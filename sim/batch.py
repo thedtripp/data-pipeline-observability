@@ -39,6 +39,7 @@ class Run:
     attempt: int = 1
     not_before: int = 0
     queued_at: int | None = None
+    started_at: int | None = None
     finishes_at: int | None = None
     order: int = 0
 

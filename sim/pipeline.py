@@ -174,6 +174,10 @@ class Pipeline:
         self.m_delay = r.histogram("pipeline_partition_delay_seconds",
                                    "Hour close to derived partition built (scheduled runs)", ("table",),
                                    (900, 1200, 1800, 2700, 3600, 5400, 7200, 10800))
+        # Deliberate mistake: a run id as a label makes one series per run attempt,
+        # without bound. Its cardinality budget in the adapter is what stops it.
+        self.m_run_duration = r.gauge("pipeline_batch_run_duration_seconds",
+                                      "Duration of each batch run attempt (high-cardinality demo)", ("run",))
         for topic in TOPICS:
             self.m_produced.inc(topic, amount=0)
         for job in self.jobs:
@@ -259,12 +263,15 @@ class Pipeline:
         while sch.queue and len(sch.running) < sch.slots:
             run = sch.queue.pop(0)
             minutes = batch.BATCH_JOBS[run.job][1] * self.rng.uniform(0.8, 1.25)
+            run.started_at = t
             run.finishes_at = t + round(minutes * 60)
             sch.running.append(run)
 
     def _finish(self, run):
         table = self.tables[run.job]
         gate = self._quality_gate(run)
+        self.m_run_duration.set(run.finishes_at - run.started_at,
+                                f"{run.job}#{run.order}")
         if gate is None and self.rng.random() >= batch.TRANSIENT_FAIL_P:
             self.m_runs.inc(run.job, run.kind, "success")
             if run.kind in ("scheduled", "reprocess"):

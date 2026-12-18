@@ -361,7 +361,7 @@ function buildTopology() {
   for (const [name, groups] of sections) {
     const rack = el("div", { class: "rack" }, el("div", { class: "rack-label", text: name }));
     for (const [g, gi] of groups) {
-      const head = el("div", { class: "node-head" }, el("span", { class: "name", text: g.label }));
+      const head = el("div", { class: "node-head" }, el("span", { class: "name", text: g.label, title: g.label }));
       const cells = el("div", { class: "cells" });
       const node = el("div", { class: "node" }, head, cells);
       const cellEls = g.cells.map((cid, ci) => {

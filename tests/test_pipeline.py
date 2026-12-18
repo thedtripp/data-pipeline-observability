@@ -114,6 +114,20 @@ class FaultInjectionTest(unittest.TestCase):
                 self.assertLess(res["series"][0]["values"][-1], 60)
 
 
+class CardinalityTest(unittest.TestCase):
+    def test_per_run_label_stays_under_budget_on_a_normal_day(self):
+        self.assertEqual(run("normal").ingestor.dropped, {})
+
+    def test_backfill_and_reprocessing_trip_the_per_run_cap(self):
+        r = run("incident")
+        self.assertEqual(set(r.ingestor.dropped), {"pipeline_batch_run_duration_seconds"})
+        stored = query_range(r.tsdb, "count(pipeline_batch_run_duration_seconds)", r.end, r.end, 60)
+        self.assertEqual(stored["series"][0]["values"][-1], 200)
+        tripped = {a["labels"].get("metric") for a in alerts.evaluate_all(ADAPTER.alert_rules(), r.tsdb, 0, r.end)
+                   if a["alert"] == "CardinalityCapTripped"}
+        self.assertEqual(tripped, {"pipeline_batch_run_duration_seconds"})
+
+
 class WarehouseTest(unittest.TestCase):
     def test_normal_day_tables_fresh_and_complete(self):
         r = run("normal")

@@ -26,7 +26,9 @@ class DataPipelineAdapter(Adapter):
                "and hourly batch jobs, watched through golden signals and freshness SLOs.")
     default_scenario = "incident"
     topology_interval_s = 300
-    cardinality_caps = {"pipeline_consumer_lag_seconds": 256}
+    # Label-cardinality budgets (distinct label sets per metric). The per-run
+    # metric is the deliberate mistake: a run id as a label, capped at 200.
+    cardinality_caps = {"pipeline_consumer_lag_seconds": 256, "pipeline_batch_run_duration_seconds": 200}
 
     def scenarios(self):
         return _scenarios()
@@ -95,6 +97,11 @@ class DataPipelineAdapter(Adapter):
             Panel("ingest_series", "Stored series", "ingestion", "count", [
                 Query("Series", "factory_tsdb_series"),
             ]),
+            Panel("run_series", "Per-run duration series", "ingestion", "count", [
+                Query("Stored", "count(pipeline_batch_run_duration_seconds)"),
+            ], description="pipeline_batch_run_duration_seconds has a run id label: one new series per "
+                           "batch run attempt. Its budget is 200; past it, new runs are dropped.",
+               references=[{"label": "cap", "value": 200}]),
             Panel("ingest_drops", "Samples dropped by cardinality cap", "ingestion", "per_min", [
                 Query("{metric}", "sum by (metric) (rate(factory_ingest_dropped_samples_total[5m])) * 60"),
             ]),
