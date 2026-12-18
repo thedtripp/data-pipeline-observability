@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Observability dashboard</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="viz-root">
+  <header class="page-head">
+    <div class="head-row">
+      <div>
+        <h1 id="title">Loading…</h1>
+        <p id="tagline" class="sub"></p>
+      </div>
+      <button id="theme-toggle" class="btn" type="button" aria-label="Toggle dark mode">Dark mode</button>
+    </div>
+    <p id="provenance" class="provenance"></p>
+  </header>
+
+  <div class="sticky-bar">
+    <div id="banner" class="banner" role="status" aria-live="polite"></div>
+    <div class="scrubber">
+      <button id="play" class="btn" type="button" aria-label="Play">Play</button>
+      <input id="cursor" type="range" min="0" max="0" step="300" value="0" aria-label="Time">
+      <output id="cursor-label" for="cursor" class="tnum"></output>
+    </div>
+  </div>
+
+  <main>
+    <section id="stats" class="stats" aria-label="Headline numbers"></section>
+
+    <section aria-labelledby="h-golden">
+      <h2 id="h-golden">Golden signals</h2>
+      <p class="section-note">Throughput, latency, saturation, errors. Shaded bands mark firing alerts; dashed lines are alert thresholds. Click a chart to move the time cursor.</p>
+      <div id="golden" class="grid-2"></div>
+    </section>
+
+    <section aria-labelledby="h-topo">
+      <div class="section-head">
+        <h2 id="h-topo">Topology</h2>
+        <div id="topo-modes" class="segmented" role="group" aria-label="Color cells by"></div>
+      </div>
+      <div id="topo-legend" class="legend-row"></div>
+      <div id="topology" class="topology"></div>
+    </section>
+
+    <section aria-labelledby="h-timeline">
+      <h2 id="h-timeline">Incident timeline</h2>
+      <p class="section-note">Injected faults, mitigations and every alert that fired. Click a row to jump there.</p>
+      <ol id="timeline" class="timeline"></ol>
+    </section>
+
+    <section aria-labelledby="h-break">
+      <h2 id="h-break">Breakdowns</h2>
+      <div id="breakdowns" class="grid-3"></div>
+    </section>
+
+    <section aria-labelledby="h-ingest">
+      <h2 id="h-ingest">Pipeline health &amp; measured numbers</h2>
+      <p class="section-note">The observability pipeline watching itself: stored series, samples refused by the label-cardinality cap, and benchmark results from the build that produced this page.</p>
+      <div class="grid-3">
+        <div id="measured" class="card"></div>
+        <div id="ingestion" class="ingest-charts"></div>
+      </div>
+    </section>
+  </main>
+
+  <footer id="footer" class="page-foot"></footer>
+</div>
+<div id="tooltip" class="tooltip" role="tooltip" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>

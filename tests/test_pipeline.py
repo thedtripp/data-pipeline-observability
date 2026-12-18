@@ -1,0 +1,97 @@
+"""Adapter tests: fault injection, determinism, query sanity.
+
+The fault-injection checks are the factory's verification loop: every
+scenario must trip the alerts it exists to demonstrate, and the fault-free
+day must trip none. Keep EXPECTED in step with sim/scenarios.py.
+"""
+
+import sys
+import unittest
+from pathlib import Path
+
+ADAPTER_DIR = Path(__file__).resolve().parent.parent
+CORE = next(p / "core" for p in (ADAPTER_DIR, *ADAPTER_DIR.parents) if (p / "core" / "factory_core").is_dir())
+sys.path.insert(0, str(CORE))
+
+from factory_core import alerts, sim  # noqa: E402
+from factory_core.loader import load_adapter  # noqa: E402
+from factory_core.promql import query_range  # noqa: E402
+
+ADAPTER = load_adapter(ADAPTER_DIR)
+META_ALERTS = {"CardinalityCapTripped"}  # pipeline health, not a domain fault
+
+# scenario -> (alert, labels) pairs that must fire; nothing else may (seed 42)
+EXPECTED = {
+    "normal": set(),
+    "traffic_spike": {("ConsumerLagHigh", "job=sessionizer"), ("ConsumerLagHigh", "job=order_enricher"),
+                      ("ConsumerLagHigh", "job=payment_ledger"), ("ConsumerLagHigh", "job=user_sync")},
+    "hot_partition": {("ConsumerLagHigh", "job=sessionizer")},
+    "bad_deploy": {("ConsumerLagHigh", "job=order_enricher")},
+}
+
+_runs = {}
+
+
+def run(scenario, seed=42):
+    if (scenario, seed) not in _runs:
+        _runs[scenario, seed] = sim.run(ADAPTER, scenario, seed=seed, topology=False)
+    return _runs[scenario, seed]
+
+
+def fired(scenario, seed=42):
+    r = run(scenario, seed)
+    return {(a["alert"], ",".join(f"{k}={v}" for k, v in sorted(a["labels"].items())))
+            for a in alerts.evaluate_all(ADAPTER.alert_rules(), r.tsdb, 0, r.end)
+            if a["alert"] not in META_ALERTS}
+
+
+class FaultInjectionTest(unittest.TestCase):
+    def test_every_scenario_has_an_expectation(self):
+        self.assertEqual(set(ADAPTER.scenarios()), set(EXPECTED))
+
+    def test_each_scenario_trips_exactly_its_alerts(self):
+        for scenario, expected in EXPECTED.items():
+            with self.subTest(scenario=scenario):
+                self.assertEqual(fired(scenario), expected)
+
+    def test_normal_day_is_quiet_on_other_seeds(self):
+        for seed in (1, 2, 3):
+            with self.subTest(seed=seed):
+                self.assertEqual(fired("normal", seed), set())
+
+    def test_hot_partition_lags_only_the_hot_partition(self):
+        r = run("hot_partition")
+        res = query_range(r.tsdb, 'max_over_time(pipeline_consumer_lag_seconds{job="sessionizer"}[6h])',
+                          r.end, r.end, 60)
+        worst = {s["labels"]["partition"]: s["values"][-1] for s in res["series"]}
+        self.assertGreater(worst["5"], 600)
+        self.assertTrue(all(v < 60 for p, v in worst.items() if p != "5"), worst)
+
+    def test_lag_recovers_after_each_fault(self):
+        for scenario in ("traffic_spike", "hot_partition", "bad_deploy"):
+            with self.subTest(scenario=scenario):
+                r = run(scenario)
+                res = query_range(r.tsdb, "max(pipeline_consumer_lag_seconds)", r.end, r.end, 60)
+                self.assertLess(res["series"][0]["values"][-1], 60)
+
+
+class DeterminismTest(unittest.TestCase):
+    def test_same_seed_same_data(self):
+        expr = "sum by (job) (rate(pipeline_events_consumed_total[5m]))"
+        a, b = (query_range(sim.run(ADAPTER, "bad_deploy", seed=7, topology=False, duration_s=3 * 3600).tsdb,
+                            expr, 0, 3 * 3600, 60) for _ in range(2))
+        self.assertEqual(a, b)
+
+    def test_every_panel_query_returns_data(self):
+        r = run("normal")
+        for panel in ADAPTER.panels():
+            if panel.signal == "ingestion":
+                continue
+            for q in panel.queries:
+                with self.subTest(panel=panel.id, query=q.label):
+                    res = query_range(r.tsdb, q.expr, 0, r.end, 300)
+                    self.assertTrue(any(v is not None for s in res["series"] for v in s["values"]))
+
+
+if __name__ == "__main__":
+    unittest.main()
