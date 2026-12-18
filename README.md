@@ -8,9 +8,9 @@ observability stack: Prometheus-style instrumentation, ingestion with
 per-metric label-cardinality caps, tiered storage, a PromQL-subset query
 engine, threshold alerting and a static dashboard.
 
-> **Work in progress.** This stage simulates the streaming layer (four
-> partitioned topics and the stream jobs that read them) and the warehouse
-> tables those jobs write. A batch scheduler and data-quality faults come next.
+> **Work in progress.** This stage simulates the streaming layer, the
+> warehouse tables it writes, and hourly batch jobs that build derived tables
+> from them. Data-quality faults and a full incident day come next.
 
 ## What's simulated so far
 
@@ -36,19 +36,34 @@ a minute.
 * **Completeness** of an hourly partition is rows landed divided by the
   producers' own audit count of events sent in that hour.
 
+Five hourly batch jobs build derived tables on a scheduler with 4 worker slots:
+
+```
+raw.sessions ─┬─> agg.sessions_hourly ───────────────────┐
+              └─> agg.active_users_hourly <── dim.users   ├─> ml.user_features
+raw.orders ───┬─> agg.revenue_hourly ──────────────────────┤
+raw.payments ─┘                                            └─> mart.exec_dashboard  (also reads active_users)
+```
+
+A run for an hour starts 10 minutes after the hour closes, waits until every
+input has that hour, then queues for a slot. Failed attempts retry twice. A
+derived table's freshness target is 2 hours, so a late input delays
+everything downstream of it, and only that.
+
 | Signal | Query |
 |---|---|
 | Throughput | `sum(rate(pipeline_events_produced_total[5m]))` vs `..._consumed_total` |
 | Latency | `max(pipeline_table_freshness_seconds / pipeline_table_freshness_slo_seconds)`: worst table's freshness as a share of its target |
-| Saturation | `max by (job) (pipeline_processor_utilization_ratio)` |
-| Errors | dead-lettered events / all processed events |
+| Saturation | `max by (job) (pipeline_processor_utilization_ratio)`, and batch slots busy / total |
+| Errors | dead-lettered events / all processed events, and failed batch attempts / all attempts |
 
 | Scenario | Fault | Must fire |
 |---|---|---|
 | `normal` | none, 24 h of daily traffic | nothing |
 | `traffic_spike` | 2.2x traffic for an hour | `ConsumerLagHigh` on every job, `FreshnessSLOBreached` on every table |
-| `hot_partition` | a hot key sends 32% of `page_views` to one partition | `ConsumerLagHigh{job="sessionizer"}` (one partition only), `FreshnessSLOBreached{table="raw.sessions"}` |
+| `hot_partition` | a hot key sends 45% of `page_views` to one partition for an hour | `ConsumerLagHigh{job="sessionizer"}` (one partition only), `FreshnessSLOBreached` on `raw.sessions` and the four tables built from it; the revenue path stays fresh |
 | `bad_deploy` | `order_enricher` runs at 35% speed until rolled back | `ConsumerLagHigh{job="order_enricher"}`, `FreshnessSLOBreached{table="raw.orders"}` |
+| `backfill` | a 7-day backfill (168 runs) launched at normal priority, moved to low priority 90 min later | `SchedulerBacklogged`, `FreshnessSLOBreached` on all five derived tables |
 
 ## Run it
 

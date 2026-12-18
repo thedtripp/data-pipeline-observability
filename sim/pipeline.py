@@ -6,7 +6,8 @@ capacity. Whatever it can't process waits, and the age of the oldest waiting
 event is that partition's consumer lag.
 
 Each stream job writes what it processed into a warehouse table partitioned by
-event hour, committing once a minute. A table's freshness is the age of its
+event hour, committing once a minute. Hourly batch jobs (sim/batch.py) build
+derived tables from those, in dependency order. A table's freshness is the age of its
 committed watermark: everything before the watermark has landed. Because the
 watermark is the minimum over the job's partitions, one slow partition holds
 the whole table back. Completeness of an hourly partition compares rows landed
@@ -22,6 +23,8 @@ import random
 from collections import deque
 
 from factory_core.metrics import Registry
+
+from sim import batch
 
 PARTITIONS = 8
 H = 3600
@@ -68,11 +71,20 @@ class Table:
         self.watermark = 0        # everything with event time before this has landed
         self.expected = {}        # hour -> events the producers say they sent
         self.landed = {}          # hour -> events that reached the table
+        self.built = set()        # derived tables: hours whose partition is built
 
     def freshness_s(self, now: int) -> int:
         return now - self.watermark
 
+    def has_hour(self, hour: int) -> bool:
+        """Is this hour's partition complete enough for a batch job to read?"""
+        if self.kind == "derived":
+            return hour in self.built
+        return self.watermark >= (hour + 1) * H
+
     def completeness(self, hour: int):
+        if self.kind == "derived":
+            return 1.0 if hour in self.built else 0.0
         exp = self.expected.get(hour, 0)
         return None if exp == 0 else min(1.0, self.landed.get(hour, 0) / exp)
 
@@ -103,6 +115,8 @@ class Pipeline:
         self.t = 0
         self.events = []
         self._active = set()
+        self._backfills = set()
+        self.gave_up = set()      # derived tables with a partition that exhausted its retries
 
         skew = {t: self._weights() for t in TOPICS}
         self.tables = {}
@@ -110,6 +124,9 @@ class Pipeline:
         for name, (topic, cap, table, rows) in STREAM_JOBS.items():
             self.tables[table] = Table(table, RAW_FRESHNESS_SLO_S, "raw")
             self.jobs[name] = StreamJob(name, topic, cap, skew[topic], self.tables[table], rows)
+        for name in batch.BATCH_JOBS:
+            self.tables[name] = Table(name, batch.DERIVED_FRESHNESS_SLO_S, "derived")
+        self.scheduler = batch.Scheduler()
 
         r = self.registry = Registry()
         self.m_produced = r.counter("pipeline_events_produced_total", "Events published", ("topic",))
@@ -127,6 +144,16 @@ class Pipeline:
         self.m_slo = r.gauge("pipeline_table_freshness_slo_seconds", "Freshness target", ("table",))
         self.m_complete = r.gauge("pipeline_table_partition_completeness_ratio",
                                   "Rows landed / producer audit count, for the last closed hour", ("table",))
+        self.m_runs = r.counter("pipeline_batch_runs_total", "Batch run attempts by outcome",
+                                ("job", "kind", "outcome"))
+        self.m_slots_busy = r.gauge("pipeline_scheduler_slots_busy", "Worker slots running a batch job")
+        self.m_slots = r.gauge("pipeline_scheduler_slots_total", "Worker slots")
+        self.m_queued = r.gauge("pipeline_scheduler_queued_runs", "Runs ready and waiting for a slot", ("kind",))
+        self.m_oldest = r.gauge("pipeline_scheduler_oldest_queued_seconds",
+                                "How long the oldest ready run has waited for a slot", ("kind",))
+        self.m_delay = r.histogram("pipeline_partition_delay_seconds",
+                                   "Hour close to derived partition built (scheduled runs)", ("table",),
+                                   (900, 1200, 1800, 2700, 3600, 5400, 7200, 10800))
         for topic in TOPICS:
             self.m_produced.inc(topic, amount=0)
         for job in self.jobs:
@@ -135,6 +162,10 @@ class Pipeline:
         for table in self.tables.values():
             self.m_rows.inc(table.name, amount=0)
             self.m_slo.set(table.slo_s, table.name)
+        for job in batch.BATCH_JOBS:
+            for outcome in ("success", "retry", "failed"):
+                self.m_runs.inc(job, "scheduled", outcome, amount=0)
+        self.m_slots.set(self.scheduler.slots)
         self._export()
 
     def _weights(self):
@@ -174,7 +205,59 @@ class Pipeline:
         if t % H == 0:
             for table in self.tables.values():
                 table.forget_before(t // H - 30)
+        self._schedule(t)
         self._export()
+
+    # -- batch ----------------------------------------------------------------
+    def _schedule(self, t):
+        sch = self.scheduler
+        if t % H == batch.GRACE_S and t >= H + batch.GRACE_S:
+            for job in batch.BATCH_JOBS:
+                sch.submit(batch.Run(job, t // H - 1))
+        for run in [r for r in sch.running if r.finishes_at <= t]:
+            sch.running.remove(run)
+            self._finish(run)
+        for run in list(sch.waiting):
+            inputs = batch.BATCH_JOBS[run.job][0]
+            if t >= run.not_before and (run.kind == "backfill" or
+                                        all(self.tables[i].has_hour(run.hour) for i in inputs)):
+                sch.waiting.remove(run)
+                run.queued_at = t
+                sch.queue.append(run)
+        sch.queue.sort(key=sch.priority)
+        while sch.queue and len(sch.running) < sch.slots:
+            run = sch.queue.pop(0)
+            minutes = batch.BATCH_JOBS[run.job][1] * self.rng.uniform(0.8, 1.25)
+            run.finishes_at = t + round(minutes * 60)
+            sch.running.append(run)
+
+    def _finish(self, run):
+        table = self.tables[run.job]
+        if self.rng.random() >= self._fail_p(run):
+            self.m_runs.inc(run.job, run.kind, "success")
+            if run.kind == "scheduled":
+                table.built.add(run.hour)
+                self.m_rows.inc(run.job, amount=batch.BATCH_JOBS[run.job][2])
+                self.m_delay.observe(self.t - (run.hour + 1) * H, run.job)
+                self._advance(table)
+            return
+        if run.attempt < batch.MAX_ATTEMPTS:
+            self.m_runs.inc(run.job, run.kind, "retry")
+            self.scheduler.submit(batch.Run(run.job, run.hour, run.kind, run.attempt + 1,
+                                            self.t + batch.RETRY_AFTER_S))
+        else:
+            self.m_runs.inc(run.job, run.kind, "failed")
+            self.gave_up.add(run.job)
+            self._event("failure", f"{run.job} gave up on {run.hour % 24:02d}:00 after {run.attempt} attempts")
+
+    def _fail_p(self, run):
+        return batch.TRANSIENT_FAIL_P
+
+    def _advance(self, table):
+        h = table.watermark // H
+        while h in table.built:
+            h += 1
+        table.watermark = h * H
 
     def _commit(self, job):
         table = job.table
@@ -193,6 +276,14 @@ class Pipeline:
             elif key not in active and key in self._active:
                 self._event(*self._describe(f, False))
         self._active = active
+        for f in self.scenario.faults:
+            key = (f.kind, f.start, f.end)
+            if f.kind == "backfill" and key in active and key not in self._backfills:
+                self._backfills.add(key)
+                for i in range(f.params["hours"]):
+                    self.scheduler.submit(batch.Run(f.params["job"], -1 - i, "backfill"))
+            if f.kind == "backfill" and key in self._backfills and key not in active:
+                self.scheduler.backfill_low_priority = True
         for job in self.jobs.values():
             job.speed = 1.0
         for f in self._faults("bad_deploy"):
@@ -200,6 +291,9 @@ class Pipeline:
 
     def _describe(self, f, starting):
         p = f.params
+        if f.kind == "backfill":
+            return (("load", f"7-day backfill of {p['job']} launched at normal priority ({p['hours']} runs)")
+                    if starting else ("mitigation", "On-call moves the backfill to low priority"))
         if f.kind == "hot_partition":
             return (("fault", f"Hot key: {p['share']:.0%} of {p['topic']} now lands on partition {p['partition']}")
                     if starting else ("recovery", f"{p['topic']} key skew fixed (new partitioner rolled out)"))
@@ -258,5 +352,11 @@ class Pipeline:
         last_closed = self.t // H - 1
         for table in self.tables.values():
             self.m_fresh.set(table.freshness_s(self.t), table.name)
-            c = table.completeness(last_closed)
-            self.m_complete.set(1.0 if c is None else round(c, 4), table.name)
+            if table.kind == "raw":
+                c = table.completeness(last_closed)
+                self.m_complete.set(1.0 if c is None else round(c, 4), table.name)
+        sch = self.scheduler
+        self.m_slots_busy.set(len(sch.running))
+        for kind in ("scheduled", "backfill"):
+            self.m_queued.set(sum(1 for r in sch.queue if r.kind == kind), kind)
+            self.m_oldest.set(sch.oldest_queued_s(self.t, kind), kind)

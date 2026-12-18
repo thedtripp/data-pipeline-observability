@@ -53,11 +53,17 @@ def scenarios() -> dict:
             "traffic_spike", "6 h of evening traffic with a 2.2x spike for an hour (a product launch).",
             6 * H, _bump(evening, 2 * H, 3 * H, 2.2)),
         "hot_partition": Scenario(
-            "hot_partition", "6 h: a hot key sends 32% of page_views to one partition for 90 min.",
+            "hot_partition", "6 h: a hot key sends 45% of page_views to one partition for an hour. "
+                             "raw.sessions falls behind, and every table built from it goes stale too.",
             6 * H, evening,
-            [Fault("hot_partition", 2 * H, 3 * H + 30 * M, {"topic": "page_views", "partition": 5, "share": 0.32})]),
+            [Fault("hot_partition", 1 * H, 2 * H, {"topic": "page_views", "partition": 5, "share": 0.45})]),
         "bad_deploy": Scenario(
             "bad_deploy", "6 h: an order_enricher deploy runs at 35% speed until rolled back 75 min later.",
             6 * H, evening,
             [Fault("bad_deploy", 2 * H, 3 * H + 15 * M, {"job": "order_enricher", "speed": 0.35})]),
+        "backfill": Scenario(
+            "backfill", "6 h: a 7-day backfill of ml.user_features is launched at normal priority at 02:00 "
+                        "and floods the batch scheduler until on-call moves it to low priority at 03:30.",
+            6 * H, evening,
+            [Fault("backfill", 2 * H, 3 * H + 30 * M, {"job": "ml.user_features", "hours": 168})]),
     }

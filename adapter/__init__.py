@@ -3,7 +3,7 @@
 from factory_core.adapter import Adapter, Panel, Query
 from factory_core.alerts import AlertRule
 
-from sim import pipeline
+from sim import batch, pipeline
 from sim.scenarios import scenarios as _scenarios
 
 PRODUCED = "sum(rate(pipeline_events_produced_total[5m]))"
@@ -11,6 +11,9 @@ CONSUMED = "sum(rate(pipeline_events_consumed_total[5m]))"
 DLQ = "sum(rate(pipeline_events_failed_total[5m]))"
 DLQ_RATIO = f"{DLQ} / ({DLQ} + {CONSUMED})"
 FRESH_RATIO = "pipeline_table_freshness_seconds / pipeline_table_freshness_slo_seconds"
+ATTEMPTS = 'sum(increase(pipeline_batch_runs_total{kind="scheduled"}[1h]))'
+BAD_ATTEMPTS = 'sum(increase(pipeline_batch_runs_total{kind="scheduled",outcome!="success"}[1h]))'
+DELAY_P = "histogram_quantile({q}, sum by (le) (rate(pipeline_partition_delay_seconds_bucket[2h])))"
 JOB_DLQ_RATIO = ("sum by (job) (rate(pipeline_events_failed_total[5m])) / "
                  "(sum by (job) (rate(pipeline_events_failed_total[5m])) + "
                  "sum by (job) (rate(pipeline_events_consumed_total[5m])))")
@@ -19,8 +22,8 @@ JOB_DLQ_RATIO = ("sum by (job) (rate(pipeline_events_failed_total[5m])) / "
 class DataPipelineAdapter(Adapter):
     name = "data_pipeline"
     title = "Data Pipeline Observability"
-    tagline = ("A simulated data pipeline: partitioned event topics, stream processors and the "
-               "warehouse tables they feed, watched through golden signals and freshness SLOs.")
+    tagline = ("A simulated data pipeline: partitioned event topics, stream processors, warehouse tables "
+               "and hourly batch jobs, watched through golden signals and freshness SLOs.")
     default_scenario = "hot_partition"
     topology_interval_s = 300
     cardinality_caps = {"pipeline_consumer_lag_seconds": 256}
@@ -44,14 +47,16 @@ class DataPipelineAdapter(Adapter):
             ], description="How old each table's newest complete data is, as a share of its freshness target. "
                            "Above 100% the people and jobs reading the table see stale data.",
                references=[{"label": "SLO", "value": 1}]),
-            Panel("saturation", "Processor utilization", "saturation", "ratio", [
+            Panel("saturation", "Processor and scheduler utilization", "saturation", "ratio", [
                 Query("{job}", "max by (job) (pipeline_processor_utilization_ratio)"),
-            ], description="Processed / capacity per stream job. At 100% a job can't keep up and lag grows.",
-               y_max=1.1),
-            Panel("errors", "Dead-letter ratio", "errors", "ratio", [
-                Query("Dead-lettered / all", DLQ_RATIO),
-            ], description="Events that failed processing and went to the dead-letter queue. "
-                           "The alert fires per job at 1%.", y_max=0.02),
+                Query("Batch scheduler slots", "sum(pipeline_scheduler_slots_busy) / sum(pipeline_scheduler_slots_total)"),
+            ], description="Processed / capacity per stream job, and the share of batch worker slots in use. "
+                           "At 100% work queues up.", y_max=1.1),
+            Panel("errors", "Error ratios", "errors", "ratio", [
+                Query("Dead-lettered events", DLQ_RATIO),
+                Query("Failed batch attempts (1 h)", f"{BAD_ATTEMPTS} / {ATTEMPTS}"),
+            ], description="Stream events sent to the dead-letter queue, and batch run attempts that failed "
+                           "(retried or given up).", y_max=0.05),
             Panel("lag_by_job", "Worst consumer lag by stream job", "breakdown", "seconds", [
                 Query("{job}", "max by (job) (pipeline_consumer_lag_seconds)"),
             ], references=[{"label": "lag alert", "value": pipeline.LAG_SLO_S}]),
@@ -61,9 +66,16 @@ class DataPipelineAdapter(Adapter):
             Panel("completeness", "Last hour's partition completeness", "breakdown", "ratio", [
                 Query("{table}", "min by (table) (pipeline_table_partition_completeness_ratio)"),
             ], y_max=1),
-            Panel("rows", "Rows written by table", "breakdown", "per_second", [
-                Query("{table}", "sum by (table) (rate(pipeline_rows_written_total[5m]))"),
+            Panel("delay", "Derived partition delay", "breakdown", "seconds", [
+                Query("p50", DELAY_P.format(q=0.5)),
+                Query("p99", DELAY_P.format(q=0.99)),
+            ], description="Time from an hour closing to its derived partitions being built, over 2 h."),
+            Panel("scheduler", "Batch runs waiting for a slot", "breakdown", "count", [
+                Query("{kind}", "sum by (kind) (pipeline_scheduler_queued_runs)"),
             ]),
+            Panel("oldest", "Oldest scheduled run waiting", "breakdown", "seconds", [
+                Query("Scheduled", 'max(pipeline_scheduler_oldest_queued_seconds{kind="scheduled"})'),
+            ], references=[{"label": "alert", "value": 900}]),
             Panel("backlog", "Events waiting by job", "breakdown", "count", [
                 Query("{job}", "sum by (job) (pipeline_consumer_lag_events)"),
             ]),
@@ -84,6 +96,14 @@ class DataPipelineAdapter(Adapter):
                       5 * 60, "warning", "A stream job is more than 2 min behind for 5 m", "latency", "seconds"),
             AlertRule("FreshnessSLOBreached", f"max by (table) ({FRESH_RATIO})", ">", 1, 5 * 60, "critical",
                       "A table's data is older than its freshness target for 5 m", "latency", "ratio"),
+            AlertRule("SchedulerBacklogged", 'max(pipeline_scheduler_oldest_queued_seconds{kind="scheduled"})',
+                      ">", 900, 10 * 60, "warning",
+                      "Hourly batch runs have waited over 15 min for a worker slot for 10 m",
+                      "saturation", "seconds"),
+            AlertRule("BatchRunFailed",
+                      'sum by (job) (increase(pipeline_batch_runs_total{kind="scheduled",outcome="failed"}[1h]))',
+                      ">", 0, 0, "critical", "A batch job gave up on a partition after all retries",
+                      "errors", "count"),
             AlertRule("DeadLetterRateHigh", JOB_DLQ_RATIO, ">", 0.01, 5 * 60, "critical",
                       "More than 1% of a stream job's events failing for 5 m", "errors", "ratio"),
             AlertRule("CardinalityCapTripped",
@@ -119,6 +139,9 @@ class DataPipelineAdapter(Adapter):
                 cells.append({"id": f"{table.name}/{h}", "values": {}, "tag": None, "category": None})
                 continue
             done = table.completeness(h)
+            if h == now_h and table.kind == "derived":
+                cells.append({"id": f"{table.name}/{h}", "values": {}, "tag": label, "category": None})
+                continue
             if h == now_h:
                 behind = table.freshness_s(now) / table.slo_s
             elif done is not None and done < 0.999:
@@ -128,11 +151,11 @@ class DataPipelineAdapter(Adapter):
             values = {"lag": round(behind, 3)}
             if done is not None:
                 values["complete"] = round(done, 4)
-            cells.append({"id": f"{table.name}/{h}", "values": values,
-                          "tag": f"{table.name} {label}", "category": None})
+            cells.append({"id": f"{table.name}/{h}", "values": values, "tag": label, "category": None})
         stale = table.freshness_s(now) > table.slo_s
+        failing = table.kind == "derived" and table.name in m.gave_up
         return {"id": table.name, "label": table.name, "section": f"{table.kind} tables",
-                "status": "stale" if stale else "ok", "cells": cells}
+                "status": "failing" if failing else "stale" if stale else "ok", "cells": cells}
 
     def topology_meta(self):
         return {
@@ -148,6 +171,7 @@ class DataPipelineAdapter(Adapter):
                 "ok": {"label": "Healthy", "level": "good"},
                 "lagging": {"label": "Lagging", "level": "warning"},
                 "stale": {"label": "Stale", "level": "serious"},
+                "failing": {"label": "Failing", "level": "critical"},
             },
         }
 
@@ -159,6 +183,8 @@ class DataPipelineAdapter(Adapter):
              "note": f"{len(pipeline.TOPICS)} topics x {pipeline.PARTITIONS} partitions"},
             {"label": "Rows written", "value": int(sum(m.m_rows._children.values())), "unit": "count",
              "note": f"{len(m.tables)} warehouse tables"},
+            {"label": "Batch runs", "value": int(sum(v for k, v in m.m_runs._children.items() if "success" in k)),
+             "unit": "count", "note": f"{len(batch.BATCH_JOBS)} hourly jobs on {batch.SLOTS} worker slots"},
         ]
 
 
