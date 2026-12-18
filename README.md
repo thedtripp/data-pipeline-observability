@@ -8,9 +8,10 @@ observability stack: Prometheus-style instrumentation, ingestion with
 per-metric label-cardinality caps, tiered storage, a PromQL-subset query
 engine, threshold alerting and a static dashboard.
 
-> **Work in progress.** This stage simulates the streaming layer, the
-> warehouse tables it writes, and hourly batch jobs that build derived tables
-> from them. Data-quality faults and a full incident day come next.
+> **Work in progress.** The simulation is complete: streaming jobs, the
+> warehouse tables they write, hourly batch jobs, data-quality faults and a
+> full incident day. The final write-up (measured numbers, an incident review,
+> a dashboard guide) comes next.
 
 ## What's simulated so far
 
@@ -50,6 +51,21 @@ input has that hour, then queues for a slot. Failed attempts retry twice. A
 derived table's freshness target is 2 hours, so a late input delays
 everything downstream of it, and only that.
 
+### Data faults
+
+* **Dead-letter queue.** An event a stream job can't parse goes to a
+  dead-letter queue instead of the table. After a fix is deployed, the queue is
+  replayed into the table and the batch runs built on the affected hours run
+  again.
+* **Row-count check.** Each raw table's last closed hour is checked: at least
+  99% of the producers' audit count must have landed.
+* **Quality gate.** A batch run refuses to build from an input hour that fails
+  that check, so bad data doesn't spread downstream. The run fails, retries,
+  and the derived table goes stale instead of wrong.
+* **Late data.** An event whose hour is already behind the table's watermark
+  lands late. Every built partition downstream of that hour is marked outdated,
+  and reprocess runs rebuild them at a priority below scheduled runs.
+
 | Signal | Query |
 |---|---|
 | Throughput | `sum(rate(pipeline_events_produced_total[5m]))` vs `..._consumed_total` |
@@ -64,6 +80,9 @@ everything downstream of it, and only that.
 | `hot_partition` | a hot key sends 45% of `page_views` to one partition for an hour | `ConsumerLagHigh{job="sessionizer"}` (one partition only), `FreshnessSLOBreached` on `raw.sessions` and the four tables built from it; the revenue path stays fresh |
 | `bad_deploy` | `order_enricher` runs at 35% speed until rolled back | `ConsumerLagHigh{job="order_enricher"}`, `FreshnessSLOBreached{table="raw.orders"}` |
 | `backfill` | a 7-day backfill (168 runs) launched at normal priority, moved to low priority 90 min later | `SchedulerBacklogged`, `FreshnessSLOBreached` on all five derived tables |
+| `schema_change` | a producer ships a new `user_updates` schema; `user_sync` dead-letters 40% of events until fixed | `DeadLetterRateHigh{job="user_sync"}`, `QualityCheckFailing{table="dim.users"}`, `BatchRunFailed` and `FreshnessSLOBreached` on the tables built from `dim.users` |
+| `late_data` | a mobile client flushes buffered `page_views`, 8% arriving hours late | `LateDataArriving{topic="page_views"}` only; ~100 reprocess runs fix the outdated partitions without breaching freshness |
+| `incident` | 24 h with a hot partition, the schema change, a backfill and late data | 13 alerts across all of the above (the default site) |
 
 ## Run it
 
@@ -74,6 +93,7 @@ python run.py build                 # simulate, measure, write site/
 python -m http.server -d site       # open http://localhost:8000
 python run.py alerts                # every scenario and the alerts it fires
 python run.py query 'max by (job) (pipeline_consumer_lag_seconds)' --scenario hot_partition
+python run.py simulate --scenario schema_change
 python -m unittest discover -s tests
 ```
 

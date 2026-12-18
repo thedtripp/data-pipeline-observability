@@ -24,7 +24,7 @@ class DataPipelineAdapter(Adapter):
     title = "Data Pipeline Observability"
     tagline = ("A simulated data pipeline: partitioned event topics, stream processors, warehouse tables "
                "and hourly batch jobs, watched through golden signals and freshness SLOs.")
-    default_scenario = "hot_partition"
+    default_scenario = "incident"
     topology_interval_s = 300
     cardinality_caps = {"pipeline_consumer_lag_seconds": 256}
 
@@ -76,9 +76,19 @@ class DataPipelineAdapter(Adapter):
             Panel("oldest", "Oldest scheduled run waiting", "breakdown", "seconds", [
                 Query("Scheduled", 'max(pipeline_scheduler_oldest_queued_seconds{kind="scheduled"})'),
             ], references=[{"label": "alert", "value": 900}]),
-            Panel("backlog", "Events waiting by job", "breakdown", "count", [
-                Query("{job}", "sum by (job) (pipeline_consumer_lag_events)"),
+            Panel("dlq", "Dead-lettered events by reason", "breakdown", "per_second", [
+                Query("{job} {reason}", "sum by (job, reason) (rate(pipeline_events_failed_total[5m]))"),
             ]),
+            Panel("quality", "Row-count checks passing", "breakdown", "count", [
+                Query("Raw tables passing", 'sum(pipeline_quality_check_passing{check="row_count"})'),
+            ], description="Raw tables whose newest fully processed hour has at least 99% of the rows "
+                           "its producers reported sending (4 = all pass)."),
+            Panel("late", "Late events by topic", "breakdown", "per_second", [
+                Query("{topic}", "sum by (topic) (rate(pipeline_late_events_total[15m]))"),
+            ], description="Events whose hour was already complete when they arrived."),
+            Panel("reprocess", "Batch reprocessing runs", "breakdown", "per_hour", [
+                Query("Reprocess runs", 'sum(rate(pipeline_batch_runs_total{kind="reprocess"}[1h])) * 3600'),
+            ], description="Partitions rebuilt because late or replayed data changed their inputs."),
             Panel("produced", "Events produced by topic", "breakdown", "per_second", [
                 Query("{topic}", "sum by (topic) (rate(pipeline_events_produced_total[5m]))"),
             ]),
@@ -104,6 +114,13 @@ class DataPipelineAdapter(Adapter):
                       'sum by (job) (increase(pipeline_batch_runs_total{kind="scheduled",outcome="failed"}[1h]))',
                       ">", 0, 0, "critical", "A batch job gave up on a partition after all retries",
                       "errors", "count"),
+            AlertRule("QualityCheckFailing", 'min by (table) (pipeline_quality_check_passing{check="row_count"})',
+                      "<", 1, 5 * 60, "warning",
+                      "A raw table's newest complete hour is missing over 1% of its rows for 5 m",
+                      "errors", "count"),
+            AlertRule("LateDataArriving", "sum by (topic) (rate(pipeline_late_events_total[15m]))", ">", 1,
+                      10 * 60, "warning", "Events are arriving for hours already marked complete",
+                      "late", "per_second"),
             AlertRule("DeadLetterRateHigh", JOB_DLQ_RATIO, ">", 0.01, 5 * 60, "critical",
                       "More than 1% of a stream job's events failing for 5 m", "errors", "ratio"),
             AlertRule("CardinalityCapTripped",
@@ -153,9 +170,11 @@ class DataPipelineAdapter(Adapter):
                 values["complete"] = round(done, 4)
             cells.append({"id": f"{table.name}/{h}", "values": values, "tag": label, "category": None})
         stale = table.freshness_s(now) > table.slo_s
-        failing = table.kind == "derived" and table.name in m.gave_up
+        failing = bool(m.gave_up.get(table.name))
+        bad_rows = table.kind == "raw" and not m.m_quality.get(table.name, "row_count")
         return {"id": table.name, "label": table.name, "section": f"{table.kind} tables",
-                "status": "failing" if failing else "stale" if stale else "ok", "cells": cells}
+                "status": "failing" if failing else "quality" if bad_rows else "stale" if stale else "ok",
+                "cells": cells}
 
     def topology_meta(self):
         return {
@@ -171,6 +190,7 @@ class DataPipelineAdapter(Adapter):
                 "ok": {"label": "Healthy", "level": "good"},
                 "lagging": {"label": "Lagging", "level": "warning"},
                 "stale": {"label": "Stale", "level": "serious"},
+                "quality": {"label": "Rows missing", "level": "serious"},
                 "failing": {"label": "Failing", "level": "critical"},
             },
         }

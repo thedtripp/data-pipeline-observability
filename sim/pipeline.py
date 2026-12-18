@@ -13,6 +13,12 @@ watermark is the minimum over the job's partitions, one slow partition holds
 the whole table back. Completeness of an hourly partition compares rows landed
 with the producers' own audit counts for that hour.
 
+Data faults: a producer schema change makes a stream job dead-letter the
+events it can't parse (they're replayed once the job is fixed); late events
+land in hours whose derived partitions were already built, which are then
+reprocessed. A row-count quality check watches every raw table, and batch
+jobs refuse to build from an input hour that fails it.
+
 Deterministic per seed: all randomness comes from one random.Random.
 """
 
@@ -50,13 +56,14 @@ RAW_FRESHNESS_SLO_S = 600
 
 MALFORMED_P = 2e-5        # background rate of events that fail to parse
 LAG_SLO_S = 120           # consumer lag target for every stream job
+QUALITY_MIN_COMPLETE = 0.99   # row-count check: landed / audit count per hour
 
 
 class Partition:
     def __init__(self, index: int, weight: float):
         self.index = index
         self.weight = weight
-        self.backlog = deque()   # [arrival_t, count], oldest first
+        self.backlog = deque()   # [arrival_t, count, event_hour], oldest first
         self.waiting = 0
 
     def lag_s(self, now: int) -> int:
@@ -102,6 +109,7 @@ class StreamJob:
         self.speed = 1.0          # 1.0 normally; a bad deploy lowers it
         self.table, self.rows_per_event = table, rows_per_event
         self.uncommitted = 0      # events processed since the last commit
+        self.dlq = {}             # event hour -> dead-lettered events awaiting replay
 
     def watermark(self, now: int) -> int:
         """Event time before which every partition has processed everything."""
@@ -116,7 +124,13 @@ class Pipeline:
         self.events = []
         self._active = set()
         self._backfills = set()
-        self.gave_up = set()      # derived tables with a partition that exhausted its retries
+        self._schema_open = set()
+        self.gave_up = {}         # derived table -> hours that exhausted their retries
+        self.outdated = {}        # derived table -> built hours that late data has changed
+        self.consumers = {}       # table -> batch jobs that read it
+        for job, (inputs, _, _) in batch.BATCH_JOBS.items():
+            for name in inputs:
+                self.consumers.setdefault(name, []).append(job)
 
         skew = {t: self._weights() for t in TOPICS}
         self.tables = {}
@@ -151,6 +165,12 @@ class Pipeline:
         self.m_queued = r.gauge("pipeline_scheduler_queued_runs", "Runs ready and waiting for a slot", ("kind",))
         self.m_oldest = r.gauge("pipeline_scheduler_oldest_queued_seconds",
                                 "How long the oldest ready run has waited for a slot", ("kind",))
+        self.m_late = r.counter("pipeline_late_events_total",
+                                "Events that arrived after their hour was already complete", ("topic",))
+        self.m_quality = r.gauge("pipeline_quality_check_passing",
+                                 "1 if the table's newest complete hour passes the row-count check", ("table", "check"))
+        self.m_quality_fail = r.counter("pipeline_quality_check_failures_total",
+                                        "Row-count check evaluations that failed", ("table", "check"))
         self.m_delay = r.histogram("pipeline_partition_delay_seconds",
                                    "Hour close to derived partition built (scheduled runs)", ("table",),
                                    (900, 1200, 1800, 2700, 3600, 5400, 7200, 10800))
@@ -163,8 +183,14 @@ class Pipeline:
             self.m_rows.inc(table.name, amount=0)
             self.m_slo.set(table.slo_s, table.name)
         for job in batch.BATCH_JOBS:
-            for outcome in ("success", "retry", "failed"):
-                self.m_runs.inc(job, "scheduled", outcome, amount=0)
+            for kind in ("scheduled", "reprocess"):
+                for outcome in ("success", "retry", "failed"):
+                    self.m_runs.inc(job, kind, outcome, amount=0)
+        for job in self.jobs.values():
+            self.m_failed.inc(job.name, "schema_mismatch", amount=0)
+            self.m_quality_fail.inc(job.table.name, "row_count", amount=0)
+        for topic in TOPICS:
+            self.m_late.inc(topic, amount=0)
         self.m_slots.set(self.scheduler.slots)
         self._export()
 
@@ -214,12 +240,17 @@ class Pipeline:
         if t % H == batch.GRACE_S and t >= H + batch.GRACE_S:
             for job in batch.BATCH_JOBS:
                 sch.submit(batch.Run(job, t // H - 1))
+        if t % (15 * 60) == 0:
+            for job, hours in self.outdated.items():
+                for h in sorted(hours):
+                    sch.submit(batch.Run(job, h, "reprocess"))
+            self.outdated = {}
         for run in [r for r in sch.running if r.finishes_at <= t]:
             sch.running.remove(run)
             self._finish(run)
         for run in list(sch.waiting):
             inputs = batch.BATCH_JOBS[run.job][0]
-            if t >= run.not_before and (run.kind == "backfill" or
+            if t >= run.not_before and (run.kind != "scheduled" or
                                         all(self.tables[i].has_hour(run.hour) for i in inputs)):
                 sch.waiting.remove(run)
                 run.queued_at = t
@@ -233,12 +264,18 @@ class Pipeline:
 
     def _finish(self, run):
         table = self.tables[run.job]
-        if self.rng.random() >= self._fail_p(run):
+        gate = self._quality_gate(run)
+        if gate is None and self.rng.random() >= batch.TRANSIENT_FAIL_P:
             self.m_runs.inc(run.job, run.kind, "success")
-            if run.kind == "scheduled":
+            if run.kind in ("scheduled", "reprocess"):
+                first = run.hour not in table.built
                 table.built.add(run.hour)
+                self.gave_up.get(run.job, set()).discard(run.hour)
                 self.m_rows.inc(run.job, amount=batch.BATCH_JOBS[run.job][2])
-                self.m_delay.observe(self.t - (run.hour + 1) * H, run.job)
+                if run.kind == "scheduled" and first:
+                    self.m_delay.observe(self.t - (run.hour + 1) * H, run.job)
+                if run.kind == "reprocess":
+                    self._mark_outdated(run.job, run.hour)
                 self._advance(table)
             return
         if run.attempt < batch.MAX_ATTEMPTS:
@@ -247,11 +284,26 @@ class Pipeline:
                                             self.t + batch.RETRY_AFTER_S))
         else:
             self.m_runs.inc(run.job, run.kind, "failed")
-            self.gave_up.add(run.job)
-            self._event("failure", f"{run.job} gave up on {run.hour % 24:02d}:00 after {run.attempt} attempts")
+            self.gave_up.setdefault(run.job, set()).add(run.hour)
+            why = f": {gate} failed its row-count check" if gate else ""
+            self._event("failure", f"{run.job} gave up on {run.hour % 24:02d}:00 after {run.attempt} attempts{why}")
 
-    def _fail_p(self, run):
-        return batch.TRANSIENT_FAIL_P
+    def _quality_gate(self, run):
+        """Name of an input whose hour fails the row-count check, if any."""
+        if run.kind == "backfill":
+            return None
+        for name in batch.BATCH_JOBS[run.job][0]:
+            table = self.tables[name]
+            if table.kind == "raw":
+                c = table.completeness(run.hour)
+                if c is not None and c < QUALITY_MIN_COMPLETE:
+                    return name
+        return None
+
+    def _mark_outdated(self, table_name, hour):
+        for job in self.consumers.get(table_name, []):
+            if hour in self.tables[job].built:
+                self.outdated.setdefault(job, set()).add(hour)
 
     def _advance(self, table):
         h = table.watermark // H
@@ -284,13 +336,41 @@ class Pipeline:
                     self.scheduler.submit(batch.Run(f.params["job"], -1 - i, "backfill"))
             if f.kind == "backfill" and key in self._backfills and key not in active:
                 self.scheduler.backfill_low_priority = True
+            if f.kind == "schema_change" and key in active:
+                self._schema_open.add(key)
+            if f.kind == "schema_change" and key in self._schema_open and key not in active:
+                self._schema_open.discard(key)
+                self._replay_dlq(self.jobs[f.params["job"]])
         for job in self.jobs.values():
             job.speed = 1.0
         for f in self._faults("bad_deploy"):
             self.jobs[f.params["job"]].speed = f.params["speed"]
 
+    def _replay_dlq(self, job):
+        """The fixed job re-reads its dead-letter queue; failed partitions are re-run."""
+        replayed = sum(job.dlq.values())
+        for hour, n in job.dlq.items():
+            job.table.landed[hour] = job.table.landed.get(hour, 0) + n
+            self._mark_outdated(job.table.name, hour)
+        job.dlq = {}
+        reruns = 0
+        for table, hours in self.gave_up.items():
+            for h in sorted(hours):
+                self.scheduler.submit(batch.Run(table, h, "reprocess"))
+                reruns += 1
+        self._event("mitigation", f"{job.name} redeployed with the new schema; {replayed:,} dead-lettered events "
+                                  f"replayed and {reruns} failed partitions re-run")
+
     def _describe(self, f, starting):
         p = f.params
+        if f.kind == "schema_change":
+            return (("fault", f"{p['topic']} producer ships a new schema; {p['job']} can't parse "
+                              f"{p['share']:.0%} of events and dead-letters them") if starting else
+                    ("recovery", f"{p['topic']} schema incident closed"))
+        if f.kind == "late_data":
+            return (("fault", f"Mobile app offline queue flushes: {p['share']:.0%} of {p['topic']} arrives "
+                              f"1-3 h after it happened") if starting else
+                    ("recovery", "Late uploads back to normal"))
         if f.kind == "backfill":
             return (("load", f"7-day backfill of {p['job']} launched at normal priority ({p['hours']} runs)")
                     if starting else ("mitigation", "On-call moves the backfill to low priority"))
@@ -316,20 +396,35 @@ class Pipeline:
         shares = self._shares(job)
         cap = job.capacity * job.speed * dt
         processed = 0
+        schema_bad = sum(f.params["share"] for f in self._faults("schema_change") if f.params["job"] == job.name)
+        dead = 0
         for part, share in zip(job.partitions, shares):
             n = self._count(rate * share * dt)
             if n:
-                part.backlog.append([self.t, n])
+                late = 0
+                for f in self._faults("late_data"):
+                    if f.params["topic"] == job.topic:
+                        late = round(n * f.params["share"])
+                for count, hour in ((n - late, self.t // H),
+                                    (late, (self.t - self.rng.randint(H, 3 * H)) // H)):
+                    if count:
+                        part.backlog.append([self.t, count, hour])
+                        job.table.expected[hour] = job.table.expected.get(hour, 0) + count
                 part.waiting += n
                 self.m_produced.inc(job.topic, amount=n)
-                hour = self.t // H
-                job.table.expected[hour] = job.table.expected.get(hour, 0) + n
             budget = int(cap * self.rng.uniform(0.92, 1.05))
             while budget and part.backlog:
                 chunk = part.backlog[0]
                 take = min(budget, chunk[1])
-                hour = chunk[0] // H
-                job.table.landed[hour] = job.table.landed.get(hour, 0) + take
+                hour = chunk[2]
+                bad = round(take * schema_bad)
+                if bad:
+                    job.dlq[hour] = job.dlq.get(hour, 0) + bad
+                    dead += bad
+                job.table.landed[hour] = job.table.landed.get(hour, 0) + take - bad
+                if (hour + 1) * H <= job.table.watermark:
+                    self.m_late.inc(job.topic, amount=take)
+                    self._mark_outdated(job.table.name, hour)
                 chunk[1] -= take
                 budget -= take
                 part.waiting -= take
@@ -337,10 +432,12 @@ class Pipeline:
                 if chunk[1] == 0:
                     part.backlog.popleft()
         bad = self._count(processed * MALFORMED_P)
-        self.m_consumed.inc(job.name, amount=processed - bad)
-        job.uncommitted += processed - bad
+        self.m_consumed.inc(job.name, amount=processed - bad - dead)
+        job.uncommitted += processed - bad - dead
         if bad:
             self.m_failed.inc(job.name, "malformed", amount=bad)
+        if dead:
+            self.m_failed.inc(job.name, "schema_mismatch", amount=dead)
         job.utilization = processed / (job.capacity * job.speed * dt * PARTITIONS)
 
     def _export(self):
@@ -355,6 +452,12 @@ class Pipeline:
             if table.kind == "raw":
                 c = table.completeness(last_closed)
                 self.m_complete.set(1.0 if c is None else round(c, 4), table.name)
+                done = table.watermark // H - 1          # newest hour the stream has fully processed
+                c = table.completeness(done)
+                ok = c is None or c >= QUALITY_MIN_COMPLETE
+                self.m_quality.set(1 if ok else 0, table.name, "row_count")
+                if not ok:
+                    self.m_quality_fail.inc(table.name, "row_count")
         sch = self.scheduler
         self.m_slots_busy.set(len(sch.running))
         for kind in ("scheduled", "backfill"):

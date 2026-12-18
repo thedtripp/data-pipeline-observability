@@ -40,6 +40,24 @@ EXPECTED = {
                  ("FreshnessSLOBreached", "table=agg.active_users_hourly"),
                  ("FreshnessSLOBreached", "table=ml.user_features"),
                  ("FreshnessSLOBreached", "table=mart.exec_dashboard")},
+    # dead-lettered rows trip the row-count check; jobs refuse to build from dim.users and give up;
+    # tables downstream of it go stale until the fix replays the dead-letter queue
+    "schema_change": {("DeadLetterRateHigh", "job=user_sync"), ("QualityCheckFailing", "table=dim.users"),
+                      ("BatchRunFailed", "job=agg.active_users_hourly"), ("BatchRunFailed", "job=ml.user_features"),
+                      ("FreshnessSLOBreached", "table=agg.active_users_hourly"),
+                      ("FreshnessSLOBreached", "table=ml.user_features"),
+                      ("FreshnessSLOBreached", "table=mart.exec_dashboard")},
+    # late events are detected and reprocessed without breaking any freshness target
+    "late_data": {("LateDataArriving", "topic=page_views")},
+    "incident": {("ConsumerLagHigh", "job=sessionizer"), ("FreshnessSLOBreached", "table=raw.sessions"),
+                 ("DeadLetterRateHigh", "job=user_sync"), ("QualityCheckFailing", "table=dim.users"),
+                 ("BatchRunFailed", "job=agg.active_users_hourly"), ("BatchRunFailed", "job=ml.user_features"),
+                 ("SchedulerBacklogged", ""), ("LateDataArriving", "topic=page_views"),
+                 ("FreshnessSLOBreached", "table=agg.sessions_hourly"),
+                 ("FreshnessSLOBreached", "table=agg.revenue_hourly"),
+                 ("FreshnessSLOBreached", "table=agg.active_users_hourly"),
+                 ("FreshnessSLOBreached", "table=ml.user_features"),
+                 ("FreshnessSLOBreached", "table=mart.exec_dashboard")},
 }
 
 _runs = {}
@@ -81,7 +99,7 @@ class FaultInjectionTest(unittest.TestCase):
         self.assertTrue(all(v < 60 for p, v in worst.items() if p != "5"), worst)
 
     def test_freshness_recovers_after_each_fault(self):
-        for scenario in ("traffic_spike", "hot_partition", "bad_deploy", "backfill"):
+        for scenario in ("traffic_spike", "hot_partition", "bad_deploy", "backfill", "schema_change", "late_data"):
             with self.subTest(scenario=scenario):
                 r = run(scenario)
                 res = query_range(r.tsdb, "max(pipeline_table_freshness_seconds / "
@@ -99,14 +117,14 @@ class FaultInjectionTest(unittest.TestCase):
 class WarehouseTest(unittest.TestCase):
     def test_normal_day_tables_fresh_and_complete(self):
         r = run("normal")
-        fresh = query_range(r.tsdb, 'max(max_over_time(pipeline_table_freshness_seconds{table=~"raw\\..*|dim\\..*"}[24h]))', r.end, r.end, 60)
+        fresh = query_range(r.tsdb, 'max(max_over_time(pipeline_table_freshness_seconds{table=~"raw[.].*|dim[.].*"}[24h]))', r.end, r.end, 60)
         self.assertLess(fresh["series"][0]["values"][-1], 2 * 60)   # one commit interval plus a scrape
         done = query_range(r.tsdb, "min(pipeline_table_partition_completeness_ratio)", 3600, r.end, 300)
         self.assertGreater(min(v for v in done["series"][0]["values"] if v is not None), 0.999)
 
     def test_one_hot_partition_holds_back_the_whole_table(self):
         r = run("hot_partition")
-        fresh = query_range(r.tsdb, 'max_over_time(pipeline_table_freshness_seconds{table=~"raw\\..*|dim\\..*"}[6h])', r.end, r.end, 60)
+        fresh = query_range(r.tsdb, 'max_over_time(pipeline_table_freshness_seconds{table=~"raw[.].*|dim[.].*"}[6h])', r.end, r.end, 60)
         worst = {s["labels"]["table"]: s["values"][-1] for s in fresh["series"]}
         self.assertGreater(worst["raw.sessions"], 1800)
         self.assertTrue(all(v < 120 for t, v in worst.items() if t != "raw.sessions"), worst)
@@ -158,6 +176,36 @@ class BatchTest(unittest.TestCase):
         p99 = query_range(r.tsdb, "histogram_quantile(0.99, sum by (le) "
                                   "(rate(pipeline_partition_delay_seconds_bucket[24h])))", r.end, r.end, 60)
         self.assertLess(p99["series"][0]["values"][-1], 3600)
+
+
+class DataFaultTest(unittest.TestCase):
+    def test_replayed_dead_letters_restore_every_hour(self):
+        r = run("schema_change")
+        m = r.model
+        users = m.tables["dim.users"]
+        hit = [h for h in range(1, 4)]
+        self.assertTrue(all(users.completeness(h) >= 0.999 for h in hit), [users.completeness(h) for h in hit])
+        self.assertEqual(m.jobs["user_sync"].dlq, {})
+        self.assertFalse(any(m.gave_up.values()), m.gave_up)
+        self.assertTrue(any("replayed" in e["text"] for e in m.events))
+
+    def test_quality_gate_blocks_builds_from_incomplete_input(self):
+        r = run("schema_change")
+        failed = query_range(r.tsdb, 'sum by (job) (increase(pipeline_batch_runs_total'
+                                     '{kind="scheduled",outcome="failed"}[6h]))', r.end, r.end, 60)
+        jobs = {s["labels"]["job"] for s in failed["series"] if s["values"][-1] and s["values"][-1] >= 1}
+        # exactly the jobs that read dim.users; jobs that don't read it are unaffected
+        self.assertEqual(jobs, {"agg.active_users_hourly", "ml.user_features"})
+
+    def test_late_events_reprocess_built_partitions(self):
+        r = run("late_data")
+        late = query_range(r.tsdb, 'sum(increase(pipeline_late_events_total{topic="page_views"}[6h]))',
+                           r.end, r.end, 60)["series"][0]["values"][-1]
+        rebuilt = query_range(r.tsdb, 'sum(increase(pipeline_batch_runs_total{kind="reprocess",outcome="success"}[6h]))',
+                              r.end, r.end, 60)["series"][0]["values"][-1]
+        self.assertGreater(late, 10_000)
+        self.assertGreater(rebuilt, 10)
+        self.assertEqual(r.model.outdated, {})
 
 
 class DeterminismTest(unittest.TestCase):

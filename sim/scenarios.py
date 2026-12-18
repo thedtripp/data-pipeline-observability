@@ -66,4 +66,29 @@ def scenarios() -> dict:
                         "and floods the batch scheduler until on-call moves it to low priority at 03:30.",
             6 * H, evening,
             [Fault("backfill", 2 * H, 3 * H + 30 * M, {"job": "ml.user_features", "hours": 168})]),
+        "schema_change": Scenario(
+            "schema_change", "6 h: at 01:00 the user_updates producer changes a field's type. user_sync "
+                             "dead-letters 40% of events until a fix ships at 03:30, then replays them.",
+            6 * H, evening, [SCHEMA(1 * H, 3 * H + 30 * M)]),
+        "late_data": Scenario(
+            "late_data", "6 h: from 01:00 to 02:30 a mobile app flushes its offline queue, so 8% of "
+                         "page_views arrive 1-3 h late. Built partitions for those hours are reprocessed.",
+            6 * H, evening, [LATE(1 * H, 2 * H + 30 * M)]),
+        "incident": Scenario(
+            "incident", "24 h day: a hot partition at 09:00, a producer schema change at 13:00 (fixed 15:30), "
+                        "a backfill launched at normal priority at 17:00 (deprioritized 18:30) and late "
+                        "mobile uploads from 20:00 to 21:30.",
+            24 * H, DIURNAL,
+            [Fault("hot_partition", 9 * H, 10 * H, {"topic": "page_views", "partition": 5, "share": 0.55}),
+             SCHEMA(13 * H, 15 * H + 30 * M),
+             Fault("backfill", 17 * H, 18 * H + 30 * M, {"job": "ml.user_features", "hours": 168}),
+             LATE(20 * H, 21 * H + 30 * M)]),
     }
+
+
+def SCHEMA(start, end):
+    return Fault("schema_change", start, end, {"topic": "user_updates", "job": "user_sync", "share": 0.4})
+
+
+def LATE(start, end):
+    return Fault("late_data", start, end, {"topic": "page_views", "share": 0.08})

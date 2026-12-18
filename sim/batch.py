@@ -58,8 +58,12 @@ class Scheduler:
         self.waiting.append(run)
 
     def priority(self, run: Run):
-        low = run.kind == "backfill" and self.backfill_low_priority
-        return (1 if low else 0, run.queued_at, run.order)
+        """Fresh hourly runs first, then reprocessing, then a deprioritized backfill."""
+        if run.kind == "backfill":
+            rank = 2 if self.backfill_low_priority else 0
+        else:
+            rank = 1 if run.kind == "reprocess" else 0
+        return (rank, run.queued_at, run.order)
 
     def oldest_queued_s(self, now: int, kind: str) -> int:
         ages = [now - r.queued_at for r in self.queue if r.kind == kind]
