@@ -8,9 +8,9 @@ observability stack: Prometheus-style instrumentation, ingestion with
 per-metric label-cardinality caps, tiered storage, a PromQL-subset query
 engine, threshold alerting and a static dashboard.
 
-> **Work in progress.** This stage simulates the streaming layer: four
-> partitioned topics (Kafka-style) and the stream jobs that read them.
-> Warehouse tables, a batch scheduler and data-quality faults come next.
+> **Work in progress.** This stage simulates the streaming layer (four
+> partitioned topics and the stream jobs that read them) and the warehouse
+> tables those jobs write. A batch scheduler and data-quality faults come next.
 
 ## What's simulated so far
 
@@ -25,19 +25,30 @@ Each topic has 8 partitions. Each stream job processes every partition at a
 fixed capacity. What it can't process waits, and **consumer lag** is the age
 of the oldest waiting event, per partition.
 
+Each stream job writes into a warehouse table partitioned by event hour
+(`raw.sessions`, `raw.orders`, `raw.payments`, `dim.users`), committing once
+a minute.
+
+* **Freshness** is the age of the table's committed watermark: the point in
+  time before which everything has landed. The watermark is the minimum
+  across the job's partitions, so one slow partition makes the whole table
+  stale. Target: 10 minutes.
+* **Completeness** of an hourly partition is rows landed divided by the
+  producers' own audit count of events sent in that hour.
+
 | Signal | Query |
 |---|---|
 | Throughput | `sum(rate(pipeline_events_produced_total[5m]))` vs `..._consumed_total` |
-| Latency | `max(pipeline_consumer_lag_seconds)` (target: under 2 min) |
+| Latency | `max(pipeline_table_freshness_seconds / pipeline_table_freshness_slo_seconds)`: worst table's freshness as a share of its target |
 | Saturation | `max by (job) (pipeline_processor_utilization_ratio)` |
 | Errors | dead-lettered events / all processed events |
 
 | Scenario | Fault | Must fire |
 |---|---|---|
 | `normal` | none, 24 h of daily traffic | nothing |
-| `traffic_spike` | 2.2x traffic for an hour | `ConsumerLagHigh` on every job |
-| `hot_partition` | a hot key sends 32% of `page_views` to one partition | `ConsumerLagHigh{job="sessionizer"}`, one partition only |
-| `bad_deploy` | `order_enricher` runs at 35% speed until rolled back | `ConsumerLagHigh{job="order_enricher"}` |
+| `traffic_spike` | 2.2x traffic for an hour | `ConsumerLagHigh` on every job, `FreshnessSLOBreached` on every table |
+| `hot_partition` | a hot key sends 32% of `page_views` to one partition | `ConsumerLagHigh{job="sessionizer"}` (one partition only), `FreshnessSLOBreached{table="raw.sessions"}` |
+| `bad_deploy` | `order_enricher` runs at 35% speed until rolled back | `ConsumerLagHigh{job="order_enricher"}`, `FreshnessSLOBreached{table="raw.orders"}` |
 
 ## Run it
 

@@ -24,9 +24,11 @@ META_ALERTS = {"CardinalityCapTripped"}  # pipeline health, not a domain fault
 EXPECTED = {
     "normal": set(),
     "traffic_spike": {("ConsumerLagHigh", "job=sessionizer"), ("ConsumerLagHigh", "job=order_enricher"),
-                      ("ConsumerLagHigh", "job=payment_ledger"), ("ConsumerLagHigh", "job=user_sync")},
-    "hot_partition": {("ConsumerLagHigh", "job=sessionizer")},
-    "bad_deploy": {("ConsumerLagHigh", "job=order_enricher")},
+                      ("ConsumerLagHigh", "job=payment_ledger"), ("ConsumerLagHigh", "job=user_sync"),
+                      ("FreshnessSLOBreached", "table=raw.sessions"), ("FreshnessSLOBreached", "table=raw.orders"),
+                      ("FreshnessSLOBreached", "table=raw.payments"), ("FreshnessSLOBreached", "table=dim.users")},
+    "hot_partition": {("ConsumerLagHigh", "job=sessionizer"), ("FreshnessSLOBreached", "table=raw.sessions")},
+    "bad_deploy": {("ConsumerLagHigh", "job=order_enricher"), ("FreshnessSLOBreached", "table=raw.orders")},
 }
 
 _runs = {}
@@ -73,6 +75,29 @@ class FaultInjectionTest(unittest.TestCase):
                 r = run(scenario)
                 res = query_range(r.tsdb, "max(pipeline_consumer_lag_seconds)", r.end, r.end, 60)
                 self.assertLess(res["series"][0]["values"][-1], 60)
+
+
+class WarehouseTest(unittest.TestCase):
+    def test_normal_day_tables_fresh_and_complete(self):
+        r = run("normal")
+        fresh = query_range(r.tsdb, "max(max_over_time(pipeline_table_freshness_seconds[24h]))", r.end, r.end, 60)
+        self.assertLess(fresh["series"][0]["values"][-1], 2 * 60)   # one commit interval plus a scrape
+        done = query_range(r.tsdb, "min(pipeline_table_partition_completeness_ratio)", 3600, r.end, 300)
+        self.assertGreater(min(v for v in done["series"][0]["values"] if v is not None), 0.999)
+
+    def test_one_hot_partition_holds_back_the_whole_table(self):
+        r = run("hot_partition")
+        fresh = query_range(r.tsdb, "max_over_time(pipeline_table_freshness_seconds[6h])", r.end, r.end, 60)
+        worst = {s["labels"]["table"]: s["values"][-1] for s in fresh["series"]}
+        self.assertGreater(worst["raw.sessions"], 1800)
+        self.assertTrue(all(v < 120 for t, v in worst.items() if t != "raw.sessions"), worst)
+
+    def test_rows_match_processed_events(self):
+        r = run("normal")
+        m = r.model
+        landed = m.m_rows.get("raw.orders")
+        processed = m.m_consumed.get("order_enricher")
+        self.assertAlmostEqual(landed, processed, delta=processed * 0.01)
 
 
 class DeterminismTest(unittest.TestCase):

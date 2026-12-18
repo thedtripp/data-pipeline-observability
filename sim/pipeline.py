@@ -1,9 +1,16 @@
-"""Simulated data pipeline: event topics, stream processors and their lag.
+"""Simulated data pipeline: event topics, stream processors, warehouse tables.
 
 Apps publish events to partitioned topics (Kafka-style). Each stream job is a
 consumer group that reads every partition of one topic at a fixed per-partition
 capacity. Whatever it can't process waits, and the age of the oldest waiting
 event is that partition's consumer lag.
+
+Each stream job writes what it processed into a warehouse table partitioned by
+event hour, committing once a minute. A table's freshness is the age of its
+committed watermark: everything before the watermark has landed. Because the
+watermark is the minimum over the job's partitions, one slow partition holds
+the whole table back. Completeness of an hourly partition compares rows landed
+with the producers' own audit counts for that hour.
 
 Deterministic per seed: all randomness comes from one random.Random.
 """
@@ -27,13 +34,16 @@ TOPICS = {
     "user_updates": 20.0,
 }
 
-# stream job -> (topic it reads, events/s one partition can process)
+# stream job -> (topic it reads, events/s one partition can process,
+#                table it writes, rows written per event)
 STREAM_JOBS = {
-    "sessionizer": ("page_views", 200.0),
-    "order_enricher": ("orders", 14.0),
-    "payment_ledger": ("payments", 12.0),
-    "user_sync": ("user_updates", 5.0),
+    "sessionizer": ("page_views", 200.0, "raw.sessions", 0.05),
+    "order_enricher": ("orders", 14.0, "raw.orders", 1.0),
+    "payment_ledger": ("payments", 12.0, "raw.payments", 1.0),
+    "user_sync": ("user_updates", 5.0, "dim.users", 1.0),
 }
+COMMIT_EVERY_S = 60       # stream sinks commit to the warehouse once a minute
+RAW_FRESHNESS_SLO_S = 600
 
 MALFORMED_P = 2e-5        # background rate of events that fail to parse
 LAG_SLO_S = 120           # consumer lag target for every stream job
@@ -50,12 +60,40 @@ class Partition:
         return now - self.backlog[0][0] if self.backlog else 0
 
 
+class Table:
+    """A warehouse table partitioned by event hour."""
+
+    def __init__(self, name: str, slo_s: int, kind: str):
+        self.name, self.slo_s, self.kind = name, slo_s, kind
+        self.watermark = 0        # everything with event time before this has landed
+        self.expected = {}        # hour -> events the producers say they sent
+        self.landed = {}          # hour -> events that reached the table
+
+    def freshness_s(self, now: int) -> int:
+        return now - self.watermark
+
+    def completeness(self, hour: int):
+        exp = self.expected.get(hour, 0)
+        return None if exp == 0 else min(1.0, self.landed.get(hour, 0) / exp)
+
+    def forget_before(self, hour: int):
+        for d in (self.expected, self.landed):
+            for h in [h for h in d if h < hour]:
+                del d[h]
+
+
 class StreamJob:
-    def __init__(self, name: str, topic: str, capacity: float, weights):
+    def __init__(self, name: str, topic: str, capacity: float, weights, table, rows_per_event):
         self.name, self.topic, self.capacity = name, topic, capacity
         self.partitions = [Partition(i, w) for i, w in enumerate(weights)]
         self.utilization = 0.0
         self.speed = 1.0          # 1.0 normally; a bad deploy lowers it
+        self.table, self.rows_per_event = table, rows_per_event
+        self.uncommitted = 0      # events processed since the last commit
+
+    def watermark(self, now: int) -> int:
+        """Event time before which every partition has processed everything."""
+        return min((p.backlog[0][0] - 1 if p.backlog else now) for p in self.partitions)
 
 
 class Pipeline:
@@ -67,8 +105,11 @@ class Pipeline:
         self._active = set()
 
         skew = {t: self._weights() for t in TOPICS}
-        self.jobs = {name: StreamJob(name, topic, cap, skew[topic])
-                     for name, (topic, cap) in STREAM_JOBS.items()}
+        self.tables = {}
+        self.jobs = {}
+        for name, (topic, cap, table, rows) in STREAM_JOBS.items():
+            self.tables[table] = Table(table, RAW_FRESHNESS_SLO_S, "raw")
+            self.jobs[name] = StreamJob(name, topic, cap, skew[topic], self.tables[table], rows)
 
         r = self.registry = Registry()
         self.m_produced = r.counter("pipeline_events_produced_total", "Events published", ("topic",))
@@ -80,11 +121,20 @@ class Pipeline:
         self.m_backlog = r.gauge("pipeline_consumer_lag_events", "Events waiting", ("job",))
         self.m_util = r.gauge("pipeline_processor_utilization_ratio",
                               "Processed / capacity over the last scrape interval", ("job",))
+        self.m_rows = r.counter("pipeline_rows_written_total", "Rows committed to the warehouse", ("table",))
+        self.m_fresh = r.gauge("pipeline_table_freshness_seconds",
+                               "Age of the table's committed watermark", ("table",))
+        self.m_slo = r.gauge("pipeline_table_freshness_slo_seconds", "Freshness target", ("table",))
+        self.m_complete = r.gauge("pipeline_table_partition_completeness_ratio",
+                                  "Rows landed / producer audit count, for the last closed hour", ("table",))
         for topic in TOPICS:
             self.m_produced.inc(topic, amount=0)
         for job in self.jobs:
             self.m_consumed.inc(job, amount=0)
             self.m_failed.inc(job, "malformed", amount=0)
+        for table in self.tables.values():
+            self.m_rows.inc(table.name, amount=0)
+            self.m_slo.set(table.slo_s, table.name)
         self._export()
 
     def _weights(self):
@@ -119,7 +169,20 @@ class Pipeline:
         load = self.scenario.load_at(t)
         for job in self.jobs.values():
             self._produce_and_consume(job, load, dt)
+            if t % COMMIT_EVERY_S == 0:
+                self._commit(job)
+        if t % H == 0:
+            for table in self.tables.values():
+                table.forget_before(t // H - 30)
         self._export()
+
+    def _commit(self, job):
+        table = job.table
+        rows = round(job.uncommitted * job.rows_per_event)
+        if rows:
+            self.m_rows.inc(table.name, amount=rows)
+        job.uncommitted = 0
+        table.watermark = job.watermark(self.t)
 
     def _fault_edges(self):
         active = {(f.kind, f.start, f.end) for f in self.scenario.faults if f.active(self.t)}
@@ -165,10 +228,14 @@ class Pipeline:
                 part.backlog.append([self.t, n])
                 part.waiting += n
                 self.m_produced.inc(job.topic, amount=n)
+                hour = self.t // H
+                job.table.expected[hour] = job.table.expected.get(hour, 0) + n
             budget = int(cap * self.rng.uniform(0.92, 1.05))
             while budget and part.backlog:
                 chunk = part.backlog[0]
                 take = min(budget, chunk[1])
+                hour = chunk[0] // H
+                job.table.landed[hour] = job.table.landed.get(hour, 0) + take
                 chunk[1] -= take
                 budget -= take
                 part.waiting -= take
@@ -177,6 +244,7 @@ class Pipeline:
                     part.backlog.popleft()
         bad = self._count(processed * MALFORMED_P)
         self.m_consumed.inc(job.name, amount=processed - bad)
+        job.uncommitted += processed - bad
         if bad:
             self.m_failed.inc(job.name, "malformed", amount=bad)
         job.utilization = processed / (job.capacity * job.speed * dt * PARTITIONS)
@@ -187,3 +255,8 @@ class Pipeline:
                 self.m_lag.set(p.lag_s(self.t), job.name, str(p.index))
             self.m_backlog.set(sum(p.waiting for p in job.partitions), job.name)
             self.m_util.set(round(job.utilization, 4), job.name)
+        last_closed = self.t // H - 1
+        for table in self.tables.values():
+            self.m_fresh.set(table.freshness_s(self.t), table.name)
+            c = table.completeness(last_closed)
+            self.m_complete.set(1.0 if c is None else round(c, 4), table.name)
