@@ -46,6 +46,19 @@
       <div id="topology" class="topology"></div>
     </section>
 
+    <section id="traces-section" aria-labelledby="h-traces" hidden>
+      <div class="section-head">
+        <h2 id="h-traces">Traces</h2>
+        <div id="trace-filter" class="segmented" role="group" aria-label="Show traces"></div>
+      </div>
+      <p id="trace-note" class="section-note"></p>
+      <div id="trace-legend" class="legend-row"></div>
+      <div class="traces">
+        <div id="trace-list" class="card trace-list" aria-label="Sampled traces before the time cursor"></div>
+        <div id="trace-detail" class="card trace-detail" aria-live="polite"></div>
+      </div>
+    </section>
+
     <section aria-labelledby="h-timeline">
       <h2 id="h-timeline">Incident timeline</h2>
       <p class="section-note">Injected faults, mitigations and every alert that fired. Click a row to jump there.</p>

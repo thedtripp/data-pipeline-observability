@@ -27,6 +27,7 @@ class RunResult:
     ingestor: Ingestor
     snapshots: list = field(default_factory=list)  # [(t, topology dict)]
     events: list = field(default_factory=list)
+    traces: list = field(default_factory=list)
     wall_seconds: float = 0.0
     scrapes: int = 0
 
@@ -76,4 +77,5 @@ def run(adapter, scenario_name=None, seed=42, scrape_interval=DEFAULT_SCRAPE_INT
         t += scrape_interval
     result.wall_seconds = time.perf_counter() - began
     result.events = list(getattr(model, "events", []))
+    result.traces = list(adapter.traces(model))
     return result
