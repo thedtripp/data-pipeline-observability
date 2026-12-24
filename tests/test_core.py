@@ -208,5 +208,130 @@ class AlertTest(unittest.TestCase):
         self.assertEqual(ivs[0]["peak"], 10.0)
 
 
+
+class CardinalityExpiryTest(unittest.TestCase):
+    def test_stale_combinations_leave_the_budget(self):
+        from factory_core.ingest import Ingestor, SERIES_STALE_S
+        from factory_core.tsdb import TSDB
+        ing = Ingestor(TSDB(), lambda n: "gauge", caps={"m": 3})
+        junk = [("m", (("id", f"j{i}"),), 1.0) for i in range(3)]
+        ing.ingest(0, junk)
+        ing.ingest(10, [("m", (("id", "real"),), 1.0)])
+        self.assertEqual(ing.dropped["m"], 1)                     # budget full of junk
+        ing.ingest(SERIES_STALE_S + 10, [("m", (("id", "real"),), 1.0)])
+        self.assertEqual(ing.dropped["m"], 1)                     # junk went stale; real gets in
+        ing.ingest(SERIES_STALE_S + 20, [("m", (("id", "real"),), 2.0)] + junk)
+        self.assertEqual(ing.dropped["m"], 2)                     # junk returns: only 2 of 3 fit beside real
+        ing.ingest(SERIES_STALE_S + 30, [("m", (("id", "late"),), 1.0)])
+        self.assertEqual(ing.dropped["m"], 3)                     # the budget is full again
+
+    def test_a_flood_against_a_full_budget_scans_once_per_horizon(self):
+        from factory_core.ingest import Ingestor, SERIES_STALE_S
+        from factory_core.tsdb import TSDB
+        ing = Ingestor(TSDB(), lambda n: "gauge", caps={"m": 300})
+        scans = []
+        real = ing._expire
+        ing._expire = lambda metric, t: (scans.append(t), real(metric, t))
+        ing.ingest(0, [("m", (("id", f"c{i}"),), 1.0) for i in range(300)])
+        for step in range(1, 61):                                 # 10 min of junk, 500 new combos per scrape
+            ing.ingest(step * 10, [("m", (("id", f"j{step}-{i}"),), 1.0) for i in range(500)])
+        self.assertEqual(len(scans), 1)                           # not 30,000
+        self.assertEqual(ing.dropped["m"], 30000)
+        ing.ingest(SERIES_STALE_S + 10, [("m", (("id", "late"),), 1.0)])
+        self.assertEqual(len(scans), 2)                           # the originals went stale: scan again
+        self.assertEqual(ing.dropped["m"], 30000)                 # and "late" got their place
+
+    def test_uncapped_metrics_are_not_tracked(self):
+        from factory_core.ingest import Ingestor
+        from factory_core.tsdb import TSDB
+        ing = Ingestor(TSDB(), lambda n: "gauge")
+        ing.ingest(0, [("m", (("id", "a"),), 1.0)])
+        self.assertEqual(ing._last, {})
+
+
+class TraceExportTest(unittest.TestCase):
+    class _Adapter:
+        def trace_meta(self):
+            return {"statuses": {"ok": {"label": "OK", "level": "good"},
+                                 "slow": {"label": "Slow", "level": "warning"}}}
+
+    @staticmethod
+    def _trace(i, status):
+        return {"id": f"t{i}", "t": i * 10.0, "name": f"t{i}", "status": status,
+                "spans": [{"id": "a", "parent": None, "name": "a", "kind": "k", "start": 0, "duration": 1.23456},
+                          {"id": "b", "parent": "a", "name": "b", "kind": "k", "start": 0.5, "duration": 2}]}
+
+    def test_problems_kept_good_ones_evenly_sampled(self):
+        from factory_core.export import trace_data
+        traces = [self._trace(i, "slow" if i % 50 == 0 else "ok") for i in range(1000)]
+        out = trace_data(self._Adapter(), traces, max_traces=100)
+        ids = [t["id"] for t in out["items"]]
+        self.assertEqual(len(ids), 100)
+        self.assertTrue({f"t{i}" for i in range(0, 1000, 50)} <= set(ids))
+        self.assertEqual(out["problems"], 20)
+        self.assertEqual(out["sampled"], 1000)
+        ts = [t["t"] for t in out["items"]]
+        self.assertEqual(ts, sorted(ts))
+        good = [t["t"] for t in out["items"] if t["status"] == "ok"]
+        self.assertGreater(good[-1] - good[0], 9000)   # spread across the run, not the first 80
+        self.assertEqual(out["items"][0]["duration"], 2.5)
+        self.assertEqual(out["items"][0]["spans"][0]["duration"], 1.235)
+
+    def test_too_many_problems_are_sampled_across_the_run(self):
+        from factory_core.export import trace_data
+        traces = [self._trace(i, "slow") for i in range(1000)]
+        out = trace_data(self._Adapter(), traces, max_traces=100)
+        ts = [t["t"] for t in out["items"]]
+        self.assertEqual(len(ts), 100)
+        self.assertGreater(ts[-1] - ts[0], 9000)       # not just the first 100 problems
+
+    def test_counts_say_how_many_problems_were_kept(self):
+        from factory_core.export import trace_data
+        out = trace_data(self._Adapter(), [self._trace(i, "slow") for i in range(1000)], max_traces=100)
+        self.assertEqual((out["problems"], out["problems_kept"]), (1000, 100))
+        out = trace_data(self._Adapter(), [self._trace(i, "slow" if i < 5 else "ok") for i in range(50)],
+                         max_traces=100)
+        self.assertEqual((out["problems"], out["problems_kept"]), (5, 5))
+
+    def test_input_order_does_not_matter(self):
+        from factory_core.export import trace_data
+        traces = [self._trace(i, "slow") for i in range(1000)]
+        grouped = [tr for i, tr in enumerate(traces) if i % 2] + [tr for i, tr in enumerate(traces) if not i % 2]
+        a = trace_data(self._Adapter(), traces, max_traces=100)
+        b = trace_data(self._Adapter(), grouped[::-1], max_traces=100)
+        self.assertEqual([t["id"] for t in a["items"]], [t["id"] for t in b["items"]])
+
+    def test_repeated_ids_are_kept_once(self):
+        from factory_core.export import trace_data
+        out = trace_data(self._Adapter(), [self._trace(1, "slow"), self._trace(1, "slow")])
+        self.assertEqual(len(out["items"]), 1)
+
+    def test_long_traces_keep_their_problem_spans(self):
+        from factory_core.export import trace_data, MAX_SPANS
+        spans = [{"id": "root", "parent": None, "name": "task", "kind": "k", "start": 0, "duration": 300}]
+        spans += [{"id": f"s{i}", "parent": "root", "name": f"step {i}", "kind": "k", "start": i, "duration": 1}
+                  for i in range(200)]
+        spans.append({"id": "bad", "parent": "s150", "name": "failed call", "kind": "k",
+                      "start": 150.5, "duration": 0.2, "status": "error"})
+        tr = {"id": "long", "t": 0, "name": "long", "status": "slow", "spans": spans}
+        item = trace_data(self._Adapter(), [tr])["items"][0]
+        ids = [s["id"] for s in item["spans"]]
+        self.assertEqual(len(ids), MAX_SPANS)
+        self.assertEqual(item["span_count"], 202)
+        self.assertIn("root", ids)
+        self.assertIn("bad", ids)
+        self.assertIn("s150", ids)                                 # its parent too
+        self.assertEqual(ids, [s["id"] for s in spans if s["id"] in ids])   # original order
+        self.assertEqual(item["duration"], 300)
+
+    def test_zero_budget_keeps_nothing(self):
+        from factory_core.export import trace_data
+        self.assertEqual(trace_data(self._Adapter(), [self._trace(1, "slow")], max_traces=0)["items"], [])
+
+    def test_no_traces_exports_nothing(self):
+        from factory_core.export import trace_data
+        self.assertIsNone(trace_data(self._Adapter(), []))
+
+
 if __name__ == "__main__":
     unittest.main()

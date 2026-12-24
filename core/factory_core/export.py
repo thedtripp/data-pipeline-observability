@@ -91,6 +91,90 @@ def topology_data(adapter, snapshots):
             "tags": tags, "categories": cats, "frames": frames}
 
 
+MAX_TRACES = 400
+MAX_SPANS = 80
+
+
+def _ms(v):
+    return round(v, 3)
+
+
+def _spread(items, n):
+    """Up to n items, evenly spaced through the list (sorted by time first)."""
+    if n <= 0:
+        return []
+    if len(items) <= n:
+        return list(items)
+    stride = len(items) / n
+    return [items[int(i * stride)] for i in range(n)]
+
+
+def _trim_spans(spans, limit=MAX_SPANS):
+    """At most ``limit`` spans, in their original order. Over the limit, keep
+    the roots, every span with a non-ok status and their ancestors, then fill
+    with the earliest of the rest, so a problem span is never the one cut."""
+    if len(spans) <= limit:
+        return spans
+    index = {s["id"]: i for i, s in enumerate(spans)}
+    keep = set()
+    for i, s in enumerate(spans):
+        if s.get("parent") is None or s.get("status", "ok") != "ok":
+            j, hops = i, 0
+            while j is not None and j not in keep and hops < 64:
+                keep.add(j)
+                j = index.get(spans[j].get("parent"))
+                hops += 1
+    keep = set(sorted(keep)[:limit])
+    for i in range(len(spans)):
+        if len(keep) >= limit:
+            break
+        keep.add(i)
+    return [spans[i] for i in sorted(keep)]
+
+
+def trace_data(adapter, traces, max_traces=MAX_TRACES):
+    """Bound the trace sample: every problem trace first, then evenly spaced
+    good ones up to ``max_traces``. If there are more problem traces than
+    that, keep an evenly spaced sample of them so every part of an incident
+    stays represented. Times are rounded to the millisecond."""
+    if not traces:
+        return None
+    meta = adapter.trace_meta()
+    levels = {k: v.get("level", "good") for k, v in meta.get("statuses", {}).items()}
+    is_problem = lambda tr: levels.get(tr["status"], "good" if tr["status"] == "ok" else "warning") != "good"
+    # adapters may return traces in any order (completion order, per worker):
+    # sort first so "evenly spaced" means evenly spaced in time; drop repeated ids
+    ordered, ids = [], set()
+    for tr in sorted(traces, key=lambda tr: (tr["t"], tr["id"])):
+        if tr["id"] not in ids:
+            ids.add(tr["id"])
+            ordered.append(tr)
+    problems = [tr for tr in ordered if is_problem(tr)]
+    good = [tr for tr in ordered if not is_problem(tr)]
+    keep = _spread(problems, max_traces)
+    problems_kept = len(keep)
+    room = max_traces - len(keep)
+    if room > 0 and good:
+        keep += _spread(good, room)
+    keep.sort(key=lambda tr: (tr["t"], tr["id"]))
+    items = []
+    for tr in keep:
+        spans = _trim_spans(tr["spans"])
+        item = {
+            "id": tr["id"], "t": _ms(tr["t"]), "name": tr["name"], "status": tr["status"],
+            "duration": _ms(max((s["start"] + s["duration"] for s in tr["spans"]), default=0)),
+            "attrs": tr.get("attrs", {}),
+            "span_count": len(tr["spans"]),
+            "spans": [{"id": s["id"], "parent": s.get("parent"), "name": s["name"], "kind": s["kind"],
+                       "start": _ms(s["start"]), "duration": _ms(s["duration"]),
+                       "status": s.get("status", "ok"), "attrs": s.get("attrs", {})}
+                      for s in spans],
+        }
+        items.append(item)
+    return {"meta": meta, "sampled": len(ordered), "problems": len(problems),
+            "problems_kept": problems_kept, "items": items}
+
+
 def build_data(run, measured=None, step=60):
     adapter = run.adapter
     tsdb = run.tsdb
@@ -118,6 +202,7 @@ def build_data(run, measured=None, step=60):
         "alerts": [{**a, "peak": _round(a["peak"])} for a in evaluate_all(rules, tsdb, start, end, step)],
         "events": run.events,
         "topology": topology_data(adapter, run.snapshots),
+        "traces": trace_data(adapter, run.traces),
     }
 
 

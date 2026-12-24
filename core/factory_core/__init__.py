@@ -7,4 +7,4 @@ Pipeline: simulator -> metrics registry -> ingestion (cardinality caps)
 Standard library only, so a vendored copy runs anywhere Python 3.10+ does.
 """
 
-VERSION = "0.2.2"
+VERSION = "0.3.0"

@@ -477,6 +477,136 @@ function markTimeline() {
   state.timelineRows.forEach((r) => r.classList.toggle("active", r === best));
 }
 
+// ---------- traces ----------
+function fmtSpan(s) {
+  if (s < 1) return `${Math.round(s * 1000)} ms`;
+  if (s < 60) return `${s.toFixed(s < 10 ? 2 : 1)} s`;
+  return fmtDuration(s);
+}
+function fmtClockS(t) {
+  return `${fmtClock(t)}:${String(Math.floor(t % 60)).padStart(2, "0")}`;
+}
+function traceLevel(status) {
+  const st = (state.data.traces.meta.statuses || {})[status];
+  return st ? st.level : status === "ok" ? "good" : "warning";
+}
+function traceChip(status) {
+  const st = (state.data.traces.meta.statuses || {})[status] || { label: status };
+  const lvl = traceLevel(status);
+  return el("span", { class: `status-chip ${lvl === "good" ? "good" : lvl}` }, STATUS_ICON[lvl], st.label);
+}
+function kindIndex(kind) {
+  const kinds = state.data.traces.meta.kinds || [];
+  const i = kinds.findIndex((k) => k.id === kind);
+  return i < 0 ? kinds.length : i;
+}
+function tracesInWindow() {
+  const tr = state.data.traces, w = tr.meta.window_s || 1800, t = state.cursor;
+  let items = tr.items.filter((x) => x.t <= t && x.t > t - w);
+  if (state.traceFilter === "problems") items = items.filter((x) => traceLevel(x.status) !== "good");
+  return items.reverse();
+}
+function renderTraceControls() {
+  const opts = [["all", "All"], ["problems", "Problems only"]];
+  $("#trace-filter").replaceChildren(...opts.map(([id, label]) => el("button", {
+    class: "seg", type: "button", "aria-pressed": String(state.traceFilter === id), text: label,
+    onclick: () => { state.traceFilter = id; renderTraceControls(); renderTraces(); },
+  })));
+  const m = state.data.traces.meta;
+  const legend = $("#trace-legend");
+  legend.replaceChildren(...(m.kinds || []).map((k, i) => el("span", { class: "cat-key" },
+    el("i", { style: `background:${seriesColor(i)}` }), k.label)));
+  for (const [, s] of Object.entries(m.statuses || {})) {
+    if (s.level === "good") continue;
+    legend.append(el("span", { class: "status-key" }, el("span", { class: `status-chip ${s.level}` }, STATUS_ICON[s.level], s.label)));
+  }
+}
+function renderTraces() {
+  const tr = state.data.traces;
+  if (!tr) return;
+  const noun = tr.meta.noun || "trace";
+  const items = tracesInWindow();
+  // a trace named in the link waits until the cursor's window contains it
+  if (state.pendingTrace && items.find((x) => x.id === state.pendingTrace)) {
+    state.traceId = state.pendingTrace;
+    state.traceChosen = true;
+    state.pendingTrace = null;
+  }
+  if (!items.find((x) => x.id === state.traceId)) {
+    const first = items.find((x) => traceLevel(x.status) !== "good") || items[0];
+    state.traceId = first ? first.id : null;
+    state.traceChosen = false;
+  }
+  const w = tr.meta.window_s || 1800;
+  const list = $("#trace-list");
+  list.replaceChildren(el("div", { class: "trace-list-head",
+    text: `${items.length} sampled ${noun}${items.length === 1 ? "" : "s"} in the ${fmtDuration(w)} before ${fmtClock(state.cursor)}` }));
+  for (const x of items) {
+    const row = el("button", { class: "trace-row", type: "button", "aria-pressed": String(x.id === state.traceId),
+      onclick: () => { state.traceId = x.id; state.traceChosen = true; state.pendingTrace = null; renderTraces(); writeHash(); } },
+      el("span", { class: "tr-time", text: fmtClockS(x.t) }),
+      el("span", { class: "tr-name", text: x.name }),
+      el("span", { class: "tr-dur", text: fmtSpan(x.duration) }),
+      traceLevel(x.status) === "good" ? el("span") : traceChip(x.status));
+    list.append(row);
+  }
+  if (!items.length) list.append(el("p", { class: "desc", text: state.traceFilter === "problems" ? `No problem ${noun}s in this window.` : `No ${noun}s sampled in this window.` }));
+  const sel = tr.items.find((x) => x.id === state.traceId);
+  renderWaterfall(sel);
+}
+function renderWaterfall(x) {
+  const box = $("#trace-detail");
+  if (!x) { box.replaceChildren(el("p", { class: "desc", text: "Select a trace to see its spans." })); return; }
+  const byId = new Map(x.spans.map((s) => [s.id, s]));
+  const depth = (s) => { let d = 0, p = s.parent; while (p && byId.has(p) && d < 12) { d++; p = byId.get(p).parent; } return d; };
+  const total = Math.max(x.duration, 1e-3);
+  const head = el("div", { class: "card-head" },
+    el("h3", { text: x.name }),
+    el("span", { class: "now" }, `${fmtClockS(x.t)} · `, el("b", { text: fmtSpan(x.duration) }), ` · ${(x.span_count ?? x.spans.length) > x.spans.length ? `${x.spans.length} of ${x.span_count}` : x.spans.length} spans `, traceChip(x.status)));
+  const attrs = el("div", { class: "trace-attrs" }, ...Object.entries(x.attrs || {}).map(([k, v]) =>
+    el("span", {}, `${k} `, el("b", { text: String(v) }))));
+  const ticks = el("div", { class: "wf-axis" });
+  for (let i = 0; i <= 4; i++) ticks.append(el("span", { style: `left:${i * 25}%`, text: fmtSpan(total * i / 4) }));
+  const rows = x.spans.map((s) => {
+    const lvl = traceLevel(s.status);
+    const left = (s.start / total) * 100, width = Math.max((s.duration / total) * 100, 0.3);
+    const bar = el("span", { class: `wf-bar${lvl === "good" ? "" : " bad " + lvl}`,
+      style: `left:${left}%;width:${width}%;background:${seriesColor(kindIndex(s.kind))}` });
+    const inside = left + width > 78;
+    const lab = el("span", { class: `wf-dur${inside ? " in" : ""}`, style: inside ? `right:${Math.max(0, 100 - left - width)}%` : `left:${left + width}%`,
+      text: `${fmtSpan(s.duration)}${lvl === "good" ? "" : " " + STATUS_ICON[lvl]}` });
+    const row = el("div", { class: "wf-row", tabindex: "0" },
+      el("span", { class: "wf-name", style: `padding-left:${depth(s) * 14}px`, title: s.name, text: s.name }),
+      el("span", { class: "wf-track" }, bar, lab));
+    const tipNodes = () => {
+      const k = (state.data.traces.meta.kinds || []).find((q) => q.id === s.kind);
+      const st = (state.data.traces.meta.statuses || {})[s.status];
+      return [el("div", { class: "tt-title", text: s.name }),
+        ttRow("Kind", k ? k.label : s.kind, seriesColor(kindIndex(s.kind))),
+        ttRow("Starts at", `+${fmtSpan(s.start)}`), ttRow("Duration", fmtSpan(s.duration)),
+        ttRow("Status", st ? st.label : s.status),
+        ...Object.entries(s.attrs || {}).map(([a, v]) => ttRow(a, String(v)))];
+    };
+    row.addEventListener("mousemove", (ev) => showTip(ev.clientX, ev.clientY, tipNodes()));
+    row.addEventListener("mouseleave", hideTip);
+    row.addEventListener("focus", () => { const r = row.getBoundingClientRect(); showTip(r.left + 200, r.bottom, tipNodes()); });
+    row.addEventListener("blur", hideTip);
+    return row;
+  });
+  const det = el("details", { class: "table-view" }, el("summary", { text: "Table view" }));
+  det.append(el("div", { class: "scroll" }, el("table", {},
+    el("thead", {}, el("tr", {}, ...["Span", "Kind", "Start", "Duration", "Status"].map((h) => el("th", { text: h })))),
+    el("tbody", {}, ...x.spans.map((s) => el("tr", {}, el("td", { text: s.name }), el("td", { text: s.kind }),
+      el("td", { text: `+${fmtSpan(s.start)}` }), el("td", { text: fmtSpan(s.duration) }), el("td", { text: s.status })))))));
+  box.replaceChildren(head, attrs, el("div", { class: "wf" }, el("div", { class: "wf-row wf-axis-row" }, el("span"), ticks), ...rows), det);
+}
+function writeHash() {
+  // a linked trace not reached yet stays in the URL, so a refresh keeps it
+  const id = state.pendingTrace || (state.traceChosen ? state.traceId : null);
+  const tr = id ? `&trace=${encodeURIComponent(id)}` : "";
+  history.replaceState(null, "", `#t=${Math.round(state.cursor)}${tr}`);
+}
+
 // ---------- measured ----------
 function renderMeasured() {
   const m = state.data.measured;
@@ -517,7 +647,8 @@ function setCursor(t) {
   state.charts.forEach((c) => c.update());
   paintTopology();
   markTimeline();
-  history.replaceState(null, "", `#t=${Math.round(state.cursor)}`);
+  renderTraces();
+  writeHash();
 }
 function togglePlay() {
   const btn = $("#play");
@@ -533,8 +664,8 @@ function togglePlay() {
 // ---------- boot ----------
 function renderAll() {
   state.charts.forEach((c) => c.render());
-  renderTopoControls();
-  paintTopology();
+  if (state.data.topology) { renderTopoControls(); paintTopology(); }
+  if (state.data.traces) { renderTraceControls(); renderTraces(); }
 }
 function init(d) {
   state.data = d;
@@ -557,6 +688,23 @@ function init(d) {
   renderMeasured();
   renderTimeline();
   if (d.topology) { buildTopology(); renderTopoControls(); }
+  if (d.traces && d.traces.items.length) {
+    const m = d.traces.meta;
+    $("#traces-section").hidden = false;
+    $("#h-traces").textContent = m.title || "Traces";
+    const noun = m.noun || "trace", n = (v) => v.toLocaleString("en-US");
+    const tp = d.traces, problems = tp.problems ?? 0, kept = tp.problems_kept ?? problems;
+    const how = problems > kept
+      ? `Sampled: ${n(problems)} ${noun}s had a problem, more than the page holds, so it keeps an even sample of ${n(kept)} of them across the run`
+      : `Sampled: every ${noun} with a problem${tp.items.length > kept ? ", plus an even sample of the rest" : ""}`;
+    $("#trace-note").textContent = `${m.description ? m.description + " " : ""}${how} (${n(tp.items.length)} of ${n(tp.sampled)} kept). The list follows the time cursor; hover a span for details.`;
+    state.traceFilter = "all";
+    const fromTrace = /trace=([^&]+)/.exec(location.hash);
+    // a linked trace that isn't in the sample can never be reached: ignore it
+    if (fromTrace && d.traces.items.some((x) => x.id === decodeURIComponent(fromTrace[1])))
+      state.pendingTrace = decodeURIComponent(fromTrace[1]);
+    renderTraceControls();
+  } else d.traces = null;
   const slider = $("#cursor");
   slider.min = d.meta.start; slider.max = d.meta.end;
   slider.addEventListener("input", () => setCursor(+slider.value));
@@ -572,7 +720,11 @@ function init(d) {
 
   window.addEventListener("hashchange", () => {
     const m = /t=(\d+)/.exec(location.hash);
+    const tr = /trace=([^&]+)/.exec(location.hash);
+    if (tr && d.traces && decodeURIComponent(tr[1]) !== state.traceId
+        && d.traces.items.some((x) => x.id === decodeURIComponent(tr[1]))) state.pendingTrace = decodeURIComponent(tr[1]);
     if (m && +m[1] !== Math.round(state.cursor)) setCursor(+m[1]);
+    else if (state.pendingTrace) renderTraces();
   });
   let rt;
   new ResizeObserver(() => { clearTimeout(rt); rt = setTimeout(() => state.charts.forEach((c) => c.render()), 80); }).observe($("main"));

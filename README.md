@@ -255,9 +255,11 @@ re-measures these and prints them on the dashboard.
   XOR encoding would cut that by roughly 10x and is the obvious next step for
   real data.
 * **Cardinality.** Budgets are per metric, counted in distinct label sets.
-  Over budget, *new* series are dropped and counted. Existing series are never
-  evicted, because silently breaking a dashboard that already works is worse
-  than refusing a new series. Per-run data belongs in logs or a run table, not
+  Over budget, *new* series are dropped and counted. A series that is still
+  being scraped is never evicted, because silently breaking a dashboard that
+  already works is worse than refusing a new series. One with no samples for an
+  hour stops counting against the budget, and its history stays queryable.
+  Per-run data belongs in logs or a run table, not
   in metric labels.
 * **Query engine.** A PromQL subset: selectors and matchers, `rate`,
   `increase`, `*_over_time`, `histogram_quantile`, aggregations with `by`, and
@@ -332,4 +334,4 @@ docs/        dashboard guide, query reference, incident write-up, screenshots
 run.py       CLI
 ```
 
-Generated from the observability project factory (core v0.2.2).
+Generated from the observability project factory (core v0.3.0).

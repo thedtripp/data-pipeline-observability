@@ -6,7 +6,8 @@ An adapter supplies:
   * load profiles and fault scenarios (normal, surge, failure, recovery...),
   * the four golden-signal panels, as PromQL-subset queries,
   * alert rules,
-  * a topology view: groups of cells plus layout hints for the visualizer.
+  * a topology view: groups of cells plus layout hints for the visualizer,
+  * optionally, sampled traces: one unit of work broken into timed spans.
 
 Everything else (storage, ingestion, query, alerting, dashboard, export) is
 core and identical across adapters.
@@ -107,6 +108,28 @@ class Adapter:
          "modes": [{"id", "label", "kind": "sequential", "value", "min", "max",
                     "format", "ramp": "blue"|"orange", "mark", "mark_label"}
                    | {"id", "label", "kind": "categorical", "categories": [...]}],
+         "statuses": {status: {"label", "level": "good"|"warning"|"serious"|"critical"}}}"""
+        return {}
+
+    def traces(self, model) -> list:
+        """Optional. Sampled traces kept by the model, read once after the run:
+        [{"id": str, "t": start (s from scenario start), "name": str, "status": str,
+          "attrs": {str: str|number},
+          "spans": [{"id": str, "parent": span id | None, "name": str, "kind": str,
+                     "start": s after the trace start, "duration": s, "status": str,
+                     "attrs": {...}}]}]
+        Traces may come in any order; export sorts them by t. It keeps every
+        trace whose status level is not "good" (see trace_meta) if they fit in
+        its budget of 400, otherwise an evenly spaced sample of them, and fills
+        any room left with evenly spaced good ones. A trace keeps at most 80
+        spans: roots, non-ok spans and their ancestors first, then the
+        earliest others; the dashboard says when spans were left out."""
+        return []
+
+    def trace_meta(self) -> dict:
+        """Static description of traces:
+        {"title", "noun", "description", "window_s": how far back the list looks,
+         "kinds": [{"id", "label"}]  (span kinds, in legend and colour order),
          "statuses": {status: {"label", "level": "good"|"warning"|"serious"|"critical"}}}"""
         return {}
 
